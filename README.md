@@ -39,25 +39,37 @@ bash orig_run/pull_core_from_drive.sh --stage verify
 
 ### Stage B — Pre-Flight GPU Gates & Formal 50-Epoch Run
 
+Run the offline regression suite from the repository root with `python -m unittest discover -s tests -v` in the training environment. It uses a CPU Lightning model and temporary files. The six-epoch test checks that `last.ckpt` advances on **every** epoch when validation runs only every fifth epoch.
+
 ```bash
+PILOT="$(mktemp -d /tmp/rfworld_orig.XXXXXXXX)"
+
 # 1. Synthetic 2-epoch (4 steps) -> resume to 3rd epoch (6 steps) + one-shot snapshot reload check
-bash orig_run/run_train_orig.sh --smoke-test --output-dir /tmp/rfworld_smoke_orig --max-epochs 2 --snapshot-step 3
-bash orig_run/run_train_orig.sh --smoke-test --output-dir /tmp/rfworld_smoke_orig --max-epochs 3 --snapshot-step 3 --resume
+bash orig_run/run_train_orig.sh --smoke-test --output-dir "$PILOT/smoke" --max-epochs 2 --snapshot-step 3
+bash orig_run/run_train_orig.sh --smoke-test --output-dir "$PILOT/smoke" --max-epochs 3 --snapshot-step 3 --resume
 
 # 2. Real sharded micro-batch test (num_workers=4, train -> val -> train)
 bash orig_run/run_train_orig.sh \
-  --output-dir /tmp/rfworld_micro_orig \
+  --output-dir "$PILOT/micro" --verify-reward-db-sha256 \
   --max-epochs 2 --check-val-every-n-epoch 1 --snapshot-step 0 \
   --limit-train-batches 10 --limit-val-batches 2 --num-workers 4
 
 # 3. Single-log navtest dry-run (checks /mnt/c + /mnt/e guards, PROJ/GDAL auto-env, CSV output)
 /home/hnh/rfworld_work/conda_env/bin/python -u orig_run/eval_navtest_orig.py \
   --checkpoint /home/hnh/rfworld_work/dataset/checkpoints/rfworld_tf_resnet34_pdms-905.ckpt \
-  --eval-root /tmp/rfworld_eval_dryrun_1log \
+  --eval-root "$PILOT/eval" \
   --candidate-counts 1024 \
   --max-logs 1
 
 # 4. Formal 50-epoch training (fresh output dir, seed=1, batch_size=16, 16-mixed, val every 5 ep,
 #    weights-only every 5 ep + one-shot idempotent snapshot at global_step=146300)
-bash orig_run/run_train_orig.sh --output-dir /home/hnh/rfworld_work/orig_run/exp/rfworld_orig_seed1
+bash orig_run/run_train_orig.sh --output-dir /home/hnh/rfworld_work/orig_run/exp/rfworld_orig_seed1 \
+  --verify-reward-db-sha256
 ```
+
+## Resume and evaluation rules
+
+- Start each training run in an empty directory. To continue, repeat the same command with `--resume` and the original output directory. This requires a full `checkpoints/last.ckpt`. Use `--resume-ckpt PATH` for an explicit full checkpoint. Keep the run configuration, checkpoint and snapshot pair together. Weights-only snapshots cannot restore the optimizer or scheduler.
+- The full checkpoint rolls every epoch. Weights-only files are saved every five epochs and at step 146,300. The snapshot and its `.meta.json` must agree on the run, step, file size and SHA-256. On replay from an earlier epoch, the previous complete pair is preserved under `checkpoints/superseded/` when training reaches the step again. Restore a missing or damaged pair from backup before resuming.
+- Validation fails immediately on missing or non-finite active losses. Both snapshot reload and evaluation check the complete target model key set, shapes and values. The upstream agent keeps its independently verified external anchor vocabulary.
+- Use **separate evaluation directories** for the released weights, step 146,300 and step 266,000. Each full evaluation can resume in its own directory if `evaluation_manifest.json` matches the checkpoint, anchors, candidate counts, source tree, scoring YAML and navtest split. Old unbound results are refused. Run each `--max-logs` preflight in a fresh directory. Invalid or non-finite per-token scores cannot enter the final means.

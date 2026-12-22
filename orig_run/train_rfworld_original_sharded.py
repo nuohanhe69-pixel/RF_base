@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""100%-faithful standalone sharded training entrypoint for original RFWorld (e7435529).
+"""Standalone sharded training entrypoint for original RFWorld (e7435529).
 
 Runs completely unpatched RFWorld (commit e7435529742d6090676bc901363bdbc3207da9f2)
 directly on already-sealed zero-pickle core/ .pack shards + 5.0 m EP SQLite rewards:
@@ -34,6 +34,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from uuid import uuid4
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = SCRIPT_DIR.parent
@@ -55,7 +56,6 @@ EXPECTED_RFWORLD_BASELINE_TAG = "upstream-e7435529"
 EXPECTED_RFWORLD_TREE_SHA256 = "60f0652049bfd91fd3f89618c8ed12abc40a396515f6e9f0b50f8bb3a1373576"
 EXPECTED_RFWORLD_FILE_COUNT = 147
 EXPECTED_RESNET34_SHA256 = "f6c1d7785b5d0e796a83f9643fe2cb952ac95740daa9fb2d5c8c6514fdadaeb3"
-EXPECTED_ANCHOR_SHA256 = "f656b335dd6fc914d8e0c2220b59a076a416ab6670df3f07127bc2fe1988ffcc"
 EXPECTED_SPLIT_SHA256 = "6ac2a239e83f03c7e377f78ff4f97105c045354885045cd8651de5fe89c0160c"
 EXPECTED_REWARD_PROTOCOL = "rfworld_e7435529_batch1024_yaml_ep5"
 EXPECTED_REWARD_DB_SHA256 = "4802420d83a8b55a8ef48ffe244ee5e98da5646915242135271dc9e44dbf9726"
@@ -101,6 +101,11 @@ from sharded_dataset import ShardedRFWorldDataset  # noqa: E402
 from navsim.agents.RFWorld.RFWorld_agent import RFWorldAgent  # noqa: E402
 from navsim.agents.RFWorld.configs.default import RFWorldConfig  # noqa: E402
 from navsim.planning.training.agent_lightning_module import AgentLightningModule  # noqa: E402
+
+if __package__:
+    from .checkpoint_checks import EXPECTED_ANCHOR_SHA256, check_model_state, initialize_checked
+else:
+    from checkpoint_checks import EXPECTED_ANCHOR_SHA256, check_model_state, initialize_checked
 
 LOGGER = logging.getLogger("train_rfworld_original_sharded")
 
@@ -321,6 +326,21 @@ class SyntheticOriginalRFWorldDataset(Dataset):
         return None
 
 
+def check_validation_losses(losses: Dict[str, Any], epoch: int, batch: Union[int, str]) -> None:
+    """Check the seven active losses before logging can filter out a failed value."""
+    bad = []
+    for key in ACTIVE_LOSS_KEYS:
+        value = losses.get(key)
+        if value is None:
+            bad.append(f"{key}=MISSING")
+        elif torch.is_tensor(value) and value.numel() != 1:
+            bad.append(f"{key}=non-scalar")
+        elif not math.isfinite(float(value)):
+            bad.append(f"{key}={value}")
+    if bad:
+        raise RuntimeError(f"Invalid validation losses at epoch={epoch} batch={batch}: {', '.join(bad)}")
+
+
 class OriginalRFWorldLightningModule(AgentLightningModule):
     """Inherits AgentLightningModule training_step & configure_optimizers VERBATIM.
 
@@ -376,6 +396,7 @@ class OriginalRFWorldLightningModule(AgentLightningModule):
         loss_dict = self.agent.compute_loss(features, targets, prediction)
         if isinstance(loss_dict, torch.Tensor):
             loss_dict = {"traj_loss": loss_dict}
+        check_validation_losses(loss_dict, self.current_epoch, batch_idx)
 
         total_loss = 0.0
         for loss_key, loss_value in loss_dict.items():
@@ -399,18 +420,27 @@ class WeightsOnlyEpochCheckpoint(ModelCheckpoint):
     pass
 
 
+def rolling_checkpoint(ckpt_dir: Path) -> ModelCheckpoint:
+    # In Lightning 2.2.1 the default follows validation when its cadence exceeds one epoch.
+    return ModelCheckpoint(
+        dirpath=str(ckpt_dir), save_last=True, save_top_k=0,
+        every_n_epochs=1, save_on_train_epoch_end=True,
+    )
+
+
 class OneShotStepWeightsSnapshotCallback(pl.Callback):
     """Idempotent one-shot weights-only snapshot at an exact global_step (e.g. 146,300 = 27.5 ep).
 
-    Saves atomically via tmp file + os.replace and persists both in-checkpoint callback state
-    and an on-disk meta JSON so a later resume from an earlier epoch checkpoint will NEVER
-    overwrite an already-sealed snapshot.
+    Bind the snapshot to the run and the full checkpoint. If the last full checkpoint
+    predates a sealed snapshot, preserve that prior attempt separately on replay.
     """
 
     def __init__(self, ckpt_dir: Path, target_step: int) -> None:
         super().__init__()
         self.ckpt_dir = Path(ckpt_dir)
         self.target_step = int(target_step)
+        self.run_id = uuid4().hex
+        self._replay_sha: Optional[str] = None
         self._saved: bool = False
         self._saved_epoch: Optional[int] = None
         self._saved_global_step: Optional[int] = None
@@ -426,6 +456,7 @@ class OneShotStepWeightsSnapshotCallback(pl.Callback):
 
     def state_dict(self) -> Dict[str, Any]:
         return {
+            "run_id": self.run_id,
             "target_step": self.target_step,
             "saved": self._saved,
             "saved_epoch": self._saved_epoch,
@@ -434,11 +465,69 @@ class OneShotStepWeightsSnapshotCallback(pl.Callback):
         }
 
     def load_state_dict(self, state_dict: Dict[str, Any]) -> None:
-        if int(state_dict.get("target_step", self.target_step)) == self.target_step:
-            self._saved = bool(state_dict.get("saved", False))
-            self._saved_epoch = state_dict.get("saved_epoch")
-            self._saved_global_step = state_dict.get("saved_global_step")
-            self._saved_sha256 = state_dict.get("saved_sha256")
+        if int(state_dict["target_step"]) != self.target_step:
+            raise RuntimeError("Resume snapshot step differs from the original run")
+        self.run_id = state_dict.get("run_id", self.run_id)
+        self._saved = bool(state_dict.get("saved", False))
+        self._saved_epoch = state_dict.get("saved_epoch")
+        self._saved_global_step = state_dict.get("saved_global_step")
+        self._saved_sha256 = state_dict.get("saved_sha256")
+
+    def verify(self, step: int, module: pl.LightningModule) -> None:
+        """Check both sides of the snapshot even when reload testing is disabled."""
+        if self.target_step <= 0:
+            return
+        reached = step >= self.target_step
+        if not reached and not self.snapshot_path.exists() and not self.meta_path.exists() and not self._saved:
+            return
+        if not self.snapshot_path.is_file() or not self.meta_path.is_file():
+            raise RuntimeError(f"Missing or incomplete snapshot pair: {self.snapshot_path}")
+        meta = json.loads(self.meta_path.read_text(encoding="utf-8"))
+        sha = pack_io.sha256_file(self.snapshot_path)
+        expected = {
+            "run_id": self.run_id,
+            "target_step": self.target_step,
+            "actual_global_step": self.target_step,
+            "bytes": self.snapshot_path.stat().st_size,
+            "sha256": sha,
+        }
+        bad = [key for key, value in expected.items() if meta.get(key) != value]
+        if bad:
+            raise RuntimeError(f"Snapshot metadata mismatch for {self.snapshot_path}: {bad}")
+        snapshot = torch.load(str(self.snapshot_path), map_location="cpu")
+        if snapshot.get("global_step") != self.target_step or "epoch" not in meta or snapshot.get("epoch") != meta["epoch"]:
+            raise RuntimeError(f"Snapshot step or epoch mismatch: {self.snapshot_path}")
+        check_model_state(snapshot["state_dict"], module.state_dict())
+        if reached:
+            if (
+                not self._saved
+                or self._saved_global_step != self.target_step
+                or self._saved_epoch != meta["epoch"]
+                or self._saved_sha256 != sha
+            ):
+                raise RuntimeError(f"Snapshot differs from full checkpoint state: {self.snapshot_path}")
+        elif self._saved:
+            raise RuntimeError("Full checkpoint claims a snapshot beyond its own global step")
+        else:
+            # A crash after the one-shot write, before the next epoch checkpoint.
+            self._replay_sha = sha
+
+    def prepare_resume(self, path: Path, module: pl.LightningModule) -> None:
+        checkpoint = torch.load(str(path), map_location="cpu")
+        if not checkpoint.get("optimizer_states") or not checkpoint.get("lr_schedulers") or not checkpoint.get("loops"):
+            raise RuntimeError(f"Resume requires a full training checkpoint with optimizer, scheduler and loops: {path}")
+        check_model_state(checkpoint["state_dict"], module.state_dict())
+        step = int(checkpoint["global_step"])
+        state = checkpoint.get("callbacks", {}).get(self.state_key)
+        if state:
+            self.load_state_dict(state)
+        config_path = self.ckpt_dir.parent / "resolved_config.json"
+        if config_path.exists():
+            prior = json.loads(config_path.read_text(encoding="utf-8"))
+            if prior.get("run_id") != self.run_id:
+                raise RuntimeError("Resume checkpoint does not belong to this output directory")
+        del checkpoint
+        self.verify(step, module)
 
     def on_train_batch_end(
         self,
@@ -453,15 +542,20 @@ class OneShotStepWeightsSnapshotCallback(pl.Callback):
         if int(trainer.global_step) != self.target_step:
             return
 
-        if self._saved or self.snapshot_path.is_file() or self.meta_path.is_file():
-            if not self._saved:
-                self._saved = True
-            LOGGER.info(
-                "One-shot snapshot at global_step=%d already sealed (%s); skipping overwrite.",
-                self.target_step,
-                self.snapshot_path,
-            )
+        if self._saved:
+            self.verify(self.target_step, pl_module)
             return
+        if self._replay_sha is not None:
+            if pack_io.sha256_file(self.snapshot_path) != self._replay_sha or not self.meta_path.is_file():
+                raise RuntimeError("Snapshot changed during replay")
+            archive = self.ckpt_dir / "superseded" / uuid4().hex
+            archive.mkdir(parents=True)
+            for path in (self.snapshot_path, self.meta_path):
+                path.rename(archive / path.name)
+            LOGGER.warning("Preserved snapshot from the interrupted attempt in %s", archive)
+            self._replay_sha = None
+        if self.snapshot_path.exists() or self.meta_path.exists():
+            raise RuntimeError(f"Refusing to overwrite unexpected snapshot files: {self.snapshot_path}")
 
         self.ckpt_dir.mkdir(parents=True, exist_ok=True)
         tmp_ckpt = self.ckpt_dir / f".weights-snapshot-step={self.target_step}.ckpt.tmp"
@@ -470,6 +564,7 @@ class OneShotStepWeightsSnapshotCallback(pl.Callback):
 
         sha = pack_io.sha256_file(self.snapshot_path)
         meta = {
+            "run_id": self.run_id,
             "target_step": self.target_step,
             "actual_global_step": int(trainer.global_step),
             "epoch": int(trainer.current_epoch),
@@ -479,9 +574,7 @@ class OneShotStepWeightsSnapshotCallback(pl.Callback):
             "sha256": sha,
             "created_utc": datetime.now(timezone.utc).isoformat(),
         }
-        tmp_meta = self.ckpt_dir / f".weights-snapshot-step={self.target_step}.meta.json.tmp"
-        tmp_meta.write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        os.replace(tmp_meta, self.meta_path)
+        pack_io.atomic_write_json(self.meta_path, meta)
 
         self._saved = True
         self._saved_epoch = int(trainer.current_epoch)
@@ -615,6 +708,12 @@ class MetricsAndGuardCallback(pl.Callback):
     def on_validation_epoch_end(self, trainer: pl.Trainer, pl_module: pl.LightningModule) -> None:
         if trainer.sanity_checking:
             return
+        raw = trainer.callback_metrics
+        check_validation_losses(
+            {k: raw.get(f"val/{k}_epoch") for k in ACTIVE_LOSS_KEYS},
+            trainer.current_epoch,
+            "epoch_end",
+        )
         metrics = self._extract_metrics(trainer)
         val_epoch = {k: round(v, 5) for k, v in metrics.items() if k.startswith("val/") and k.endswith("_epoch")}
         rec = {
@@ -850,9 +949,6 @@ def verify_snapshot_reload_with_unpatched_agent(
     if not snapshot_path.is_file():
         raise FileNotFoundError(f"Snapshot checkpoint not found for reload check: {snapshot_path}")
 
-    raw_ckpt = torch.load(str(snapshot_path), map_location="cpu")
-    raw_sd = raw_ckpt["state_dict"]
-
     cfg = RFWorldConfig(sim_reward_dict_path=None)
     cfg.resnet34_path = str(resnet34_path.resolve())
     cfg.cluster_file_path = str(anchor_path.resolve())
@@ -864,49 +960,7 @@ def verify_snapshot_reload_with_unpatched_agent(
         slice_indices=[0, 1, 2, 3],
         resume_from_checkpoint=False,
     )
-    reloaded.initialize()
-    reloaded.eval()
-
-    reloaded_sd = reloaded.state_dict()
-    expected_keys = {
-        k.replace("agent.", "", 1)
-        for k in raw_sd.keys()
-        if k != "agent.RFWorld_model.trajectory_anchors"
-    }
-    missing = sorted(expected_keys - set(reloaded_sd.keys()))
-    if missing:
-        raise RuntimeError(f"Reloaded unpatched RFWorldAgent missing keys: {missing[:10]}")
-
-    max_abs_diff = 0.0
-    checked_tensors = 0
-    for raw_k, raw_v in raw_sd.items():
-        if raw_k == "agent.RFWorld_model.trajectory_anchors":
-            continue
-        short_k = raw_k.replace("agent.", "", 1)
-        got_v = reloaded_sd[short_k].detach().cpu()
-        exp_v = raw_v.detach().cpu()
-        if got_v.is_floating_point():
-            if not torch.isfinite(got_v).all():
-                raise RuntimeError(f"Reloaded tensor {short_k} contains non-finite values!")
-            diff = float((got_v.float() - exp_v.float()).abs().max().item())
-            if diff > max_abs_diff:
-                max_abs_diff = diff
-        else:
-            if not torch.equal(got_v, exp_v):
-                raise RuntimeError(f"Reloaded non-float tensor mismatch on {short_k}")
-        checked_tensors += 1
-
-    if max_abs_diff > 0.0:
-        raise RuntimeError(f"Snapshot reload parity failed: max_abs_diff={max_abs_diff}")
-
-    return {
-        "snapshot_path": str(snapshot_path),
-        "raw_state_dict_keys": len(raw_sd),
-        "checked_tensors": checked_tensors,
-        "max_abs_diff": max_abs_diff,
-        "global_step": int(raw_ckpt.get("global_step", -1)),
-        "epoch": int(raw_ckpt.get("epoch", -1)),
-    }
+    return initialize_checked(reloaded, snapshot_path, anchor_path.resolve())
 
 
 def build_dataloader(
@@ -935,7 +989,7 @@ def build_dataloader(
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="100%-faithful sharded training entrypoint for unpatched original RFWorld (e7435529)."
+        description="Sharded training entrypoint for unpatched original RFWorld (e7435529)."
     )
     p.add_argument("--rfworld-repo", type=Path, default=DEFAULT_RFWORLD_REPO)
     p.add_argument("--kit-dir", type=Path, default=DEFAULT_KIT_DIR)
@@ -996,8 +1050,9 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Also verify full 2.81 GiB reward SQLite file SHA-256 at startup",
     )
-    p.add_argument("--resume", action="store_true", help="Auto-resume from <output-dir>/checkpoints/last.ckpt if present")
-    p.add_argument("--resume-ckpt", type=Path, default=None, help="Explicit checkpoint path to resume from")
+    resume = p.add_mutually_exclusive_group()
+    resume.add_argument("--resume", action="store_true", help="Require <output-dir>/checkpoints/last.ckpt")
+    resume.add_argument("--resume-ckpt", type=Path, default=None, help="Explicit full checkpoint to resume from")
     p.add_argument(
         "--smoke-test",
         action="store_true",
@@ -1012,6 +1067,20 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def resolve_resume_path(output_dir: Path, resume: bool, explicit: Optional[Path]) -> Optional[Path]:
+    if resume or explicit is not None:
+        path = explicit.expanduser().resolve() if explicit is not None else output_dir / "checkpoints" / "last.ckpt"
+        if not path.is_file():
+            raise FileNotFoundError(f"Requested resume checkpoint does not exist: {path}")
+        return path
+    # Launchers may create an empty checkpoints/ or redirect stdout before Python starts.
+    if any((output_dir / p).exists() for p in ("resolved_config.json", "metrics.jsonl", "lightning_logs")) or any(
+        (output_dir / "checkpoints").glob("*")
+    ):
+        raise FileExistsError(f"Training artifacts already exist in {output_dir}. Use --resume to continue.")
+    return None
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     logging.basicConfig(
         level=logging.INFO,
@@ -1021,6 +1090,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.accelerator == "cpu" and not args.smoke_test:
         raise ValueError("--accelerator cpu is ONLY permitted together with --smoke-test")
+
+    output_dir = args.output_dir.expanduser().resolve()
+    resume_path = resolve_resume_path(output_dir, args.resume, args.resume_ckpt)
+    ckpt_dir = output_dir / "checkpoints"
 
     # 1. Hard startup invariants
     inv = verify_startup_invariants(
@@ -1033,11 +1106,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         verify_reward_db_sha256=args.verify_reward_db_sha256,
     )
     LOGGER.info("Startup invariants PASS: %s", json.dumps(inv, ensure_ascii=False))
-
-    output_dir = args.output_dir.expanduser().resolve()
-    ckpt_dir = output_dir / "checkpoints"
-    output_dir.mkdir(parents=True, exist_ok=True)
-    ckpt_dir.mkdir(parents=True, exist_ok=True)
 
     # 2. Exact original global seed BEFORE building agent (matches run_rfworld_training.py:75,80)
     LOGGER.info("Global Seed set to %d", args.seed)
@@ -1140,23 +1208,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         limit_val_batches,
     )
 
-    # 5. Resolve resume path
-    resume_path: Optional[str] = None
-    if args.resume_ckpt is not None:
-        rp = args.resume_ckpt.expanduser().resolve()
-        if not rp.is_file():
-            raise FileNotFoundError(f"--resume-ckpt does not exist: {rp}")
-        resume_path = str(rp)
-    elif args.resume:
-        default_last = ckpt_dir / "last.ckpt"
-        if default_last.is_file():
-            resume_path = str(default_last)
-            LOGGER.info("Auto-resuming from %s", resume_path)
-        else:
-            LOGGER.info("--resume requested but %s not found; starting fresh.", default_last)
+    # 5. Reject an invalid resume before overwriting the previous configuration.
+    snapshot_cb = OneShotStepWeightsSnapshotCallback(ckpt_dir=ckpt_dir, target_step=snapshot_step)
+    if resume_path is not None:
+        snapshot_cb.prepare_resume(resume_path, lightning_module)
+        LOGGER.info("Resuming run %s from %s", snapshot_cb.run_id, resume_path)
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
 
     # 6. Write resolved_config.json BEFORE training starts
     resolved = {
+        "run_id": snapshot_cb.run_id,
         "created_utc": datetime.now(timezone.utc).isoformat(),
         "invariants": inv,
         "seed": int(args.seed),
@@ -1185,23 +1246,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "save_weights_every_n_epochs": weights_every,
         "snapshot_step": snapshot_step,
         "output_dir": str(output_dir),
-        "resume_ckpt": resume_path,
+        "resume_ckpt": str(resume_path) if resume_path else None,
         "state_dict_tensor_count": len(lightning_module.state_dict()),
         "torch_version": str(torch.__version__),
         "pl_version": str(pl.__version__),
         "gpu_name": torch.cuda.get_device_name(0) if (args.accelerator == "gpu" and torch.cuda.is_available()) else None,
     }
-    (output_dir / "resolved_config.json").write_text(
-        json.dumps(resolved, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-    )
+    pack_io.atomic_write_json(output_dir / "resolved_config.json", resolved)
 
     # 7. Bounded checkpoints (~3.4 GiB total for 50 epochs) + one-shot step snapshot + JSONL audit callback
-    last_ckpt_cb = ModelCheckpoint(
-        dirpath=str(ckpt_dir),
-        save_last=True,
-        save_top_k=0,
-        every_n_epochs=1,
-    )
+    last_ckpt_cb = rolling_checkpoint(ckpt_dir)
     weights_ckpt_cb = WeightsOnlyEpochCheckpoint(
         dirpath=str(ckpt_dir),
         filename="weights-epoch={epoch:02d}-step={step}",
@@ -1211,7 +1265,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         save_last=False,
         save_weights_only=True,
     )
-    snapshot_cb = OneShotStepWeightsSnapshotCallback(ckpt_dir=ckpt_dir, target_step=snapshot_step)
     metrics_cb = MetricsAndGuardCallback(output_dir / "metrics.jsonl", batch_size=args.batch_size)
 
     trainer = pl.Trainer(
@@ -1236,13 +1289,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             model=lightning_module,
             train_dataloaders=train_loader,
             val_dataloaders=val_loader,
-            ckpt_path=resume_path,
+            ckpt_path=str(resume_path) if resume_path else None,
         )
     finally:
         if hasattr(train_data, "close"):
             train_data.close()
         if hasattr(val_data, "close"):
             val_data.close()
+
+    snapshot_cb.verify(trainer.global_step, lightning_module)
+    if (args.smoke_test or args.verify_snapshot_reload) and 0 < snapshot_step <= trainer.global_step:
+        reload_info = verify_snapshot_reload_with_unpatched_agent(
+            snapshot_path=snapshot_cb.snapshot_path,
+            resnet34_path=args.resnet34_path,
+            anchor_path=args.anchor_path,
+        )
+        LOGGER.info("Snapshot reload verification PASS: %s", json.dumps(reload_info, ensure_ascii=False))
 
     total_sec = time.perf_counter() - t0
     LOGGER.info(
@@ -1252,14 +1314,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         total_sec,
         ckpt_dir,
     )
-
-    if (args.smoke_test or args.verify_snapshot_reload) and snapshot_step > 0 and snapshot_cb.snapshot_path.is_file():
-        reload_info = verify_snapshot_reload_with_unpatched_agent(
-            snapshot_path=snapshot_cb.snapshot_path,
-            resnet34_path=args.resnet34_path,
-            anchor_path=args.anchor_path,
-        )
-        LOGGER.info("Snapshot reload verification PASS: %s", json.dumps(reload_info, ensure_ascii=False))
 
     return 0
 
