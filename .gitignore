@@ -1,0 +1,66 @@
+# Python / tooling caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# Large datasets, sharded packs, maps, rewards, and caches (NEVER commit)
+dataset/
+datasets/
+rewards/
+*.pack
+*.idx.json
+*.sqlite
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.tar
+*.tgz
+*.tar.gz
+*.zip
+*.gz
+*.xz
+*.npy
+*.npz
+*.parquet
+*.pkl
+*.pickle
+
+# Model weights, checkpoints, and training/eval outputs (NEVER commit)
+exp/
+outputs/
+lightning_logs/
+tb_logs/
+wandb/
+*.ckpt
+*.pth
+*.pt
+*.bin
+*.safetensors
+*.onnx
+*.log
+
+# Credentials, secrets, and local configs (NEVER commit)
+.env
+.env.*
+rclone.conf
+*.pem
+*.key
+id_rsa*
+id_ed25519*
+client_secret*.json
+credentials*.json
+token*.json
