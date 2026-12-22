@@ -68,11 +68,16 @@ class TestOriginalRun(unittest.TestCase):
         trainer = pl.Trainer(
             accelerator="cpu", devices=1, max_epochs=6, check_val_every_n_epoch=5,
             logger=False, enable_progress_bar=False, enable_model_summary=False, num_sanity_val_steps=0,
-            callbacks=[train.rolling_checkpoint(self.ckpt), Observe()], default_root_dir=str(self.root),
+            callbacks=[train.rolling_checkpoint(self.ckpt), train.weights_epoch_checkpoint(self.ckpt, 2), Observe()],
+            default_root_dir=str(self.root),
         )
         trainer.fit(SmallModel(), loader, loader)
         seen.append(torch.load(path, map_location="cpu")["global_step"])
         self.assertEqual(seen, [2, 4, 6, 8, 10, 12])
+        self.assertEqual(
+            sorted(p.name for p in self.ckpt.glob("weights-epoch=*.ckpt")),
+            ["weights-epoch=01-step=4.ckpt", "weights-epoch=03-step=8.ckpt", "weights-epoch=05-step=12.ckpt"],
+        )
 
     def test_missing_resume_and_occupied_output_do_not_start_fresh(self):
         self.ckpt.mkdir()

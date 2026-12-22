@@ -387,19 +387,34 @@ for label, sub_dir, pattern in [
         shard_set.close()
     print(f"  [verify] PackShardSet {label}: {len(pack_files)} shards, {len(got_set)}/{exp_tokens} tokens OK", flush=True)
 
-rewards_status = "not_pulled_yet"
 db_p = rewards_dir / "pdm_scores_1024.sqlite"
-if db_p.is_file():
-    if (not fast_mode) and exp_db_sha:
-        act_db_sha = sha256_file(db_p)
-        if act_db_sha != exp_db_sha:
-            raise ValueError(f"rewards DB SHA-256 mismatch: got {act_db_sha}, expected {exp_db_sha}")
-    with SQLiteRewardReader(db_p) as r:
-        meta = r.meta()
-        assert meta.get("protocol_version") == exp_proto, f"SQLite protocol mismatch: {meta.get('protocol_version')}"
-        assert meta.get("anchor_sha256") == exp_anchor, f"SQLite anchor mismatch: {meta.get('anchor_sha256')}"
-        assert int(meta.get("token_count", -1)) == exp_tokens, f"SQLite count mismatch: {meta.get('token_count')}"
-    rewards_status = f"verified_ok ({exp_proto})"
+if not db_p.is_file():
+    raise FileNotFoundError(
+        f"Missing required 5.0 m rewards SQLite: {db_p} (run --stage rewards first)"
+    )
+
+db_entries = [e for e in manifest.get("files", []) if e.get("relpath") == "targets/pdm_scores_1024.sqlite"]
+assert len(db_entries) == 1, f"manifest missing unique targets/pdm_scores_1024.sqlite entry (found {len(db_entries)})"
+act_db_bytes = db_p.stat().st_size
+exp_db_bytes = int(db_entries[0]["bytes"])
+if act_db_bytes != exp_db_bytes:
+    raise ValueError(f"rewards DB byte size mismatch vs manifest: got {act_db_bytes}, expected {exp_db_bytes}")
+
+if not fast_mode:
+    act_db_sha = sha256_file(db_p)
+    if exp_db_sha and act_db_sha != exp_db_sha:
+        raise ValueError(f"rewards DB SHA-256 mismatch: got {act_db_sha}, expected {exp_db_sha}")
+    if act_db_sha != db_entries[0]["sha256"]:
+        raise ValueError(f"rewards DB SHA-256 mismatch vs manifest: got {act_db_sha}, expected {db_entries[0]['sha256']}")
+
+with SQLiteRewardReader(db_p) as r:
+    meta = r.meta()
+    row_count = r.count()
+    assert meta.get("protocol_version") == exp_proto, f"SQLite protocol mismatch: {meta.get('protocol_version')}"
+    assert meta.get("anchor_sha256") == exp_anchor, f"SQLite anchor mismatch: {meta.get('anchor_sha256')}"
+    assert int(meta.get("token_count", -1)) == exp_tokens, f"SQLite meta count mismatch: {meta.get('token_count')}"
+    assert row_count == exp_tokens, f"SQLite row count mismatch: {row_count} != {exp_tokens}"
+rewards_status = f"verified_ok ({exp_proto})"
 
 print(
     json.dumps(

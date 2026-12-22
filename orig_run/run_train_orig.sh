@@ -45,6 +45,10 @@ if [[ -n "${NUM_WORKERS:-}" ]]; then
   EXTRA_ARGS+=(--num-workers "$NUM_WORKERS")
 fi
 
+if [[ "${SKIP_SAFETY_GUARD:-0}" != "1" ]]; then
+  bash "$SCRIPT_DIR/check_host_safety.sh"
+fi
+
 exec python -u "$SCRIPT_DIR/train_rfworld_original_sharded.py" \
   --rfworld-repo "$RFWORLD_REPO" \
   --kit-dir "$KIT_DIR" \

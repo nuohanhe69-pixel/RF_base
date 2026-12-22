@@ -428,6 +428,20 @@ def rolling_checkpoint(ckpt_dir: Path) -> ModelCheckpoint:
     )
 
 
+def weights_epoch_checkpoint(ckpt_dir: Path, weights_every: int) -> WeightsOnlyEpochCheckpoint:
+    # Keep weights-only snapshots anchored to train epoch end so cadence never depends on val cadence.
+    return WeightsOnlyEpochCheckpoint(
+        dirpath=str(ckpt_dir),
+        filename="weights-epoch={epoch:02d}-step={step}",
+        auto_insert_metric_name=False,
+        every_n_epochs=weights_every,
+        save_top_k=-1,
+        save_last=False,
+        save_weights_only=True,
+        save_on_train_epoch_end=True,
+    )
+
+
 class OneShotStepWeightsSnapshotCallback(pl.Callback):
     """Idempotent one-shot weights-only snapshot at an exact global_step (e.g. 146,300 = 27.5 ep).
 
@@ -1256,15 +1270,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     # 7. Bounded checkpoints (~3.4 GiB total for 50 epochs) + one-shot step snapshot + JSONL audit callback
     last_ckpt_cb = rolling_checkpoint(ckpt_dir)
-    weights_ckpt_cb = WeightsOnlyEpochCheckpoint(
-        dirpath=str(ckpt_dir),
-        filename="weights-epoch={epoch:02d}-step={step}",
-        auto_insert_metric_name=False,
-        every_n_epochs=weights_every,
-        save_top_k=-1,
-        save_last=False,
-        save_weights_only=True,
-    )
+    weights_ckpt_cb = weights_epoch_checkpoint(ckpt_dir, weights_every)
     metrics_cb = MetricsAndGuardCallback(output_dir / "metrics.jsonl", batch_size=args.batch_size)
 
     trainer = pl.Trainer(
