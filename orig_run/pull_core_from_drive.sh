@@ -10,11 +10,12 @@ export http_proxy="$HTTP_PROXY"
 export https_proxy="$HTTPS_PROXY"
 
 RCLONE_BIN="${RCLONE_BIN:-/home/hnh/rfworld_work/bin/rclone}"
+export RCLONE_CONFIG="${RCLONE_CONFIG:-/home/hnh/rfworld_work/home/.config/rclone/rclone.conf}"
 PYTHON_BIN="${PYTHON_BIN:-/home/hnh/rfworld_work/conda_env/bin/python}"
 KIT_DIR="${KIT_DIR:-$REPO_ROOT/kit}"
 RCLONE_REMOTE="${RCLONE_REMOTE:-gdrive_rfw}"
 DRIVE_ROOT="${DRIVE_ROOT:-rfworld_research}"
-CORE_DEST="${CORE_DEST:-/mnt/d/rfworld_core}"
+CORE_DEST="${CORE_DEST:-/mnt/d/hnh_rfworld/rfworld_core}"
 REWARDS_DEST="${REWARDS_DEST:-/home/hnh/rfworld_work/orig_run/rewards}"
 
 EXPECTED_PROTOCOL="rfworld_e7435529_batch1024_yaml_ep5"
@@ -32,7 +33,7 @@ usage() {
 Usage: pull_core_from_drive.sh [--stage core|rewards|verify] [--fast]
 
 Stages:
-  core     (default) Pull sealed training shards (~129.3 GiB) to /mnt/d/rfworld_core/:
+  core     (default) Pull sealed training shards (~129.3 GiB) to /mnt/d/hnh_rfworld/rfworld_core/:
            core/features/, core/semantic/, core/targets/trajectories_*, core/splits/, core/manifest.json.
            Never pulls pdm_scores_1024.sqlite into /mnt/d or val_metric_cache/.
   rewards  Pull finalized 5.0 m core/targets/pdm_scores_1024.sqlite (2.81 GiB), updated core/manifest.json,
@@ -40,13 +41,14 @@ Stages:
            and run strict protocol/EP/token/anchor/split/SHA-256 verification gate.
            NEVER pulls from legacy p1_rewards_shards/.
   verify   Verify downloaded core/ shards (135 features, 43 semantic, 43 trajectories, 85,109/18,179 splits)
-           against finalized manifest.json (use --fast to skip re-hashing 129 GiB .pack payloads while still
-           verifying exact byte sizes, .idx.json SHA-256s, split hash, and 103,288 token index coverage).
+           and required 5.0 m rewards SQLite against finalized manifest.json (use --fast to skip re-hashing
+           payloads while still verifying exact byte sizes, .idx.json SHA-256s, split hash, and 103,288 tokens).
 
 Environment overrides:
   RCLONE_REMOTE   (default: gdrive_rfw)
+  RCLONE_CONFIG   (default: /home/hnh/rfworld_work/home/.config/rclone/rclone.conf)
   DRIVE_ROOT      (default: rfworld_research)
-  CORE_DEST       (default: /mnt/d/rfworld_core)
+  CORE_DEST       (default: /mnt/d/hnh_rfworld/rfworld_core)
   REWARDS_DEST    (default: /home/hnh/rfworld_work/orig_run/rewards)
   KIT_DIR         (default: <repo_root>/kit)
   HTTP_PROXY      (default: http://127.0.0.1:7897)
@@ -96,9 +98,9 @@ require_rclone_remote() {
   fi
   if ! "$RCLONE_BIN" listremotes 2>/dev/null | grep -Fxq "${RCLONE_REMOTE}:"; then
     cat >&2 << EOF
-[ERROR] rclone remote '${RCLONE_REMOTE}:' is not configured yet.
+[ERROR] rclone remote '${RCLONE_REMOTE}:' is not configured yet (RCLONE_CONFIG=${RCLONE_CONFIG}).
 Configure your Google Drive read-only remote once with:
-  HTTP_PROXY=${HTTP_PROXY} HTTPS_PROXY=${HTTPS_PROXY} ${RCLONE_BIN} config create ${RCLONE_REMOTE} drive scope=drive.readonly
+  mkdir -p "$(dirname "$RCLONE_CONFIG")" && HTTP_PROXY=${HTTP_PROXY} HTTPS_PROXY=${HTTPS_PROXY} RCLONE_CONFIG=${RCLONE_CONFIG} ${RCLONE_BIN} config create ${RCLONE_REMOTE} drive scope=drive.readonly
 (Or set RCLONE_REMOTE=<your_remote_name> if already configured under another name.)
 EOF
     exit 1

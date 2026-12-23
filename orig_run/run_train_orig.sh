@@ -36,7 +36,13 @@ if [[ -d "${CONDA_ENV}/lib/gdalplugins" ]]; then
 fi
 export CPL_ZIP_ENCODING="${CPL_ZIP_ENCODING:-UTF-8}"
 
-CORE_ROOT="${CORE_ROOT:-/mnt/d/rfworld_core}"
+export TMPDIR="${TMPDIR:-/home/hnh/rfworld_work/tmp}"
+export XDG_CACHE_HOME="${XDG_CACHE_HOME:-/home/hnh/rfworld_work/home/.cache}"
+export TORCH_HOME="${TORCH_HOME:-/home/hnh/rfworld_work/home/.cache/torch}"
+export HF_HOME="${HF_HOME:-/home/hnh/rfworld_work/home/.cache/huggingface}"
+mkdir -p "$TMPDIR" "$XDG_CACHE_HOME" "$TORCH_HOME" "$HF_HOME"
+
+CORE_ROOT="${CORE_ROOT:-/mnt/d/hnh_rfworld/rfworld_core}"
 REWARD_DB="${REWARD_DB:-$ORIG_ROOT/rewards/pdm_scores_1024.sqlite}"
 OUTPUT_DIR="${OUTPUT_DIR:-$ORIG_ROOT/exp/rfworld_orig_seed1}"
 

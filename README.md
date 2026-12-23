@@ -27,11 +27,13 @@ Both `orig_run/train_rfworld_original_sharded.py` and `orig_run/eval_navtest_ori
 ### Stage A — Pull & Verify Sealed Data (0 GPU)
 
 ```bash
-# 1. Configure read-only Google Drive remote once (via local proxy)
+# 1. Configure read-only Google Drive remote once (via local proxy, config strictly under /home/hnh)
+mkdir -p /home/hnh/rfworld_work/home/.config/rclone
 HTTP_PROXY=http://127.0.0.1:7897 HTTPS_PROXY=http://127.0.0.1:7897 \
+  RCLONE_CONFIG=/home/hnh/rfworld_work/home/.config/rclone/rclone.conf \
   /home/hnh/rfworld_work/bin/rclone config create gdrive_rfw drive scope=drive.readonly
 
-# 2. Pull ~129.3 GiB core shards -> /mnt/d/rfworld_core/ and 2.81 GiB 5.0m SQLite -> ext4 rewards/
+# 2. Pull ~129.3 GiB core shards -> /mnt/d/hnh_rfworld/rfworld_core/ and 2.81 GiB 5.0m SQLite -> ext4 rewards/
 bash orig_run/pull_core_from_drive.sh --stage core
 bash orig_run/pull_core_from_drive.sh --stage rewards
 bash orig_run/pull_core_from_drive.sh --stage verify
@@ -42,7 +44,7 @@ bash orig_run/pull_core_from_drive.sh --stage verify
 Run the offline regression suite from the repository root with `python -m unittest discover -s tests -v` in the training environment. It uses a CPU Lightning model and temporary files. The six-epoch test checks that `last.ckpt` advances on **every** epoch when validation runs only every fifth epoch.
 
 ```bash
-PILOT="$(mktemp -d /tmp/rfworld_orig.XXXXXXXX)"
+PILOT="$(mktemp -d /home/hnh/rfworld_work/tmp/rfworld_orig.XXXXXXXX)"
 
 # 1. Synthetic 2-epoch (4 steps) -> resume to 3rd epoch (6 steps) + one-shot snapshot reload check
 bash orig_run/run_train_orig.sh --smoke-test --output-dir "$PILOT/smoke" --max-epochs 2 --snapshot-step 3
