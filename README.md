@@ -75,3 +75,109 @@ bash orig_run/run_train_orig.sh --output-dir /home/hnh/rfworld_work/orig_run/exp
 - The full checkpoint rolls every epoch. Weights-only files are saved every five epochs and at step 146,300. The snapshot and its `.meta.json` must agree on the run, step, file size and SHA-256. On replay from an earlier epoch, the previous complete pair is preserved under `checkpoints/superseded/` when training reaches the step again. Restore a missing or damaged pair from backup before resuming.
 - Validation fails immediately on missing or non-finite active losses. Both snapshot reload and evaluation check the complete target model key set, shapes and values. The upstream agent keeps its independently verified external anchor vocabulary.
 - Use **separate evaluation directories** for the released weights, step 146,300 and step 266,000. Each full evaluation can resume in its own directory if `evaluation_manifest.json` matches the checkpoint, anchors, candidate counts, source tree, scoring YAML and navtest split. Old unbound results are refused. Run each `--max-logs` preflight in a fresh directory. Invalid or non-finite per-token scores cannot enter the final means.
+
+## Colab A100 Warm-Standby Turnkey Runbook
+
+Additive scripts under `orig_run/` (`colab_adopt_session.py`, `colab_bootstrap_and_stage.sh`, `run_train_colab.sh`, `colab_sync_checkpoints.sh`) reproduce the exact same unpatched RFWorld (`e7435529`, 50 epochs, `seed=1`, `bs=16`, `16-mixed`, 5.0 m EP rewards, rolling `last.ckpt` + 5-ep weights + step 146,300 snapshot) on a Colab A100 (`sm_80`) while keeping `RFWorld/` and Server A scripts untouched.
+
+### 1. Acquire A100 & Record Live CU Rate (Mac)
+
+- Snipe an A100 runtime via `agy-colab-panel-sniper` (or allocate directly with `colab new -s colab-a100 --gpu A100` if a sniped VM returns HTTP 404 on `/colab/ssh`).
+- Check remaining CU and live burn rate:
+
+```bash
+colab usage
+```
+
+### 2. Safely Adopt Runtime & Probe `/colab/ssh` vs HTTP 404 (Mac)
+
+> **Never** run `ssh colab-a100` before `colab-a100` is registered in `~/.config/colab-cli/sessions.json`; otherwise `colab-cli` silently triggers `_auto_create_session(gpu=None)` and bills a CPU VM.
+
+```bash
+# Auto-discover the sniped A100 from `colab sessions`, write 0600 sessions.json (token_expires_at: null),
+# refresh credentials via `colab status -s colab-a100`, and probe /colab/ssh vs HTTP 404:
+python3 orig_run/colab_adopt_session.py --session colab-a100 --proxy http://127.0.0.1:7893
+
+# Guard check before any manual SSH / rsync command:
+python3 orig_run/colab_adopt_session.py --check-only --session colab-a100
+```
+
+- Exit `0`: Full OpenSSH (`ssh colab-a100`, `scp`, `rsync`) works (keep `<= 5` concurrent SSH connections).
+- Exit `4` (HTTP 404 on `/colab/ssh`): Either control the runtime via `https_proxy=http://127.0.0.1:7893 colab exec -s colab-a100` + in-VM `rclone`, or re-allocate via `colab new -s colab-a100 --gpu A100`.
+
+### 3. Upload Private Read-Only `rclone` Config & Clone `RF_base` (Mac -> Colab)
+
+Keep all credentials strictly outside Git (`/Users/hunk/.config/rfworld_colab/rclone_ro.conf`, `drive.readonly`, mode `0600`):
+
+```bash
+ssh colab-a100 'mkdir -p -m 700 /root/.config/rclone /content && git clone https://github.com/nuohanhe69-pixel/RF_base.git /content/RF_base'
+scp /Users/hunk/.config/rfworld_colab/rclone_ro.conf colab-a100:/root/.config/rclone/rclone.conf
+ssh colab-a100 'chmod 600 /root/.config/rclone/rclone.conf'
+```
+
+### 4. Gate A + B + C — Hardware Guard, Py3.9 Env Parity & 132.344 GiB Local SSD Staging (Colab VM)
+
+```bash
+# Default headless no-proxy rclone mode (stages ONLY the 450 training files; excludes val_metric_cache & forbids p1_rewards_shards):
+cd /content/RF_base && bash orig_run/colab_bootstrap_and_stage.sh --stage all
+
+# Alternative if using interactive `colab drivemount -s colab-a100 /content/drive` (still copies to local /content SSD):
+# cd /content/RF_base && bash orig_run/colab_bootstrap_and_stage.sh --stage all --drive-mount /content/drive/MyDrive/rfworld_research
+```
+
+### 5. Gate D — B1 / B2 / B3 Micro-Batch, AdamW-Zero & CU Budget Gate (Colab VM)
+
+Pass the live A100 CU/h rate from Step 1 so B3 enforces `total_hours * LIVE_CU_PER_HOUR * 1.15 < 284.65` and verifies all 61 `agent_*` parameters have zero AdamW moments:
+
+```bash
+cd /content/RF_base && LIVE_CU_PER_HOUR=<LIVE_RATE_FROM_COLAB_USAGE> bash orig_run/run_train_colab.sh --gate-d
+```
+
+### 6. Formal 50-Epoch Training (Colab VM)
+
+Run inside `tmux` / `screen` so SSH disconnects never interrupt training:
+
+```bash
+cd /content/RF_base && bash orig_run/run_train_colab.sh --train
+```
+
+### 7. Per-Epoch Atomic Checkpoint Persistence
+
+Every sync enforces the atomic order: (i) immutable `weights-epoch=*.ckpt` + paired `weights-snapshot-step=146300.{ckpt,meta.json}` SHA-256 verified, (ii) `last.ckpt` staged to `last.ckpt.new` -> hash verified -> existing `last.ckpt` rotated to `last.ckpt.prev` -> atomic promote `last.ckpt.new -> last.ckpt`, (iii) `resolved_config.json`, `metrics.jsonl`, `train.log`.
+
+```bash
+# Option A (Zero new OAuth, run on Mac over single serialized SSH connection -> 580 GiB local disk):
+bash orig_run/colab_sync_checkpoints.sh --mode ssh-pull
+
+# Option B (Fastest datacenter speed, run inside Colab VM with a private RW rclone config):
+# One-time setup on a machine with rclone: create remote `gdrive_rfw_rw` (`scope=drive.file` or `drive`) -> /root/.config/rclone/rclone_rw.conf (chmod 600)
+bash orig_run/colab_sync_checkpoints.sh --mode rclone-push \
+  --rclone-config /root/.config/rclone/rclone_rw.conf \
+  --remote-target gdrive_rfw_rw:rfworld_research/colab_runs/rfworld_orig_seed1
+
+# Option C (If human mounted Drive via `colab drivemount -s colab-a100 /content/drive`):
+bash orig_run/colab_sync_checkpoints.sh --mode drive-mount-push \
+  --remote-dir /content/drive/MyDrive/rfworld_research/colab_runs/rfworld_orig_seed1
+```
+
+### 8. 12h Session Boundary, Epoch-27 Atomic Rule & Zero-Drift Session-2 `--resume`
+
+- **10.5h stop rule**: Stop cleanly at the next epoch boundary once VM elapsed `>= 10.5h` (never `kill -9` mid-save), run Step 7 sync, verify SHA-256s, and terminate the Colab VM (`colab stop -s colab-a100`) to return to `0 CU/h`.
+- **Epoch-27 (`global_step=146300`) atomic rule**: `146,300 = 27 * 5,320 + 2,660` occurs mid-Epoch 27. Do **not** enter Epoch 27 with `< 1.5h` remaining so `weights-snapshot-step=146300.{ckpt,meta.json}` and Epoch 27's `last.ckpt` seal in the same continuous session (`run_train_colab.sh --resume` enforces this automatically).
+- **Session-2 restage & resume**:
+
+```bash
+# On fresh Colab A100 VM (fast shard verify + full SQLite/manifest/static SHA-256):
+cd /content/RF_base && bash orig_run/colab_bootstrap_and_stage.sh --stage all --fast-verify
+
+# Restore canonical /content/rfworld_work/exp/rfworld_orig_seed1 (pick matching backend):
+# (Mac)  bash orig_run/colab_sync_checkpoints.sh --mode ssh-push
+# (VM)   bash orig_run/colab_sync_checkpoints.sh --mode rclone-pull --remote-target gdrive_rfw_rw:rfworld_research/colab_runs/rfworld_orig_seed1
+
+# Resume zero-drift to epoch 49 (global_step=266000):
+cd /content/RF_base && bash orig_run/run_train_colab.sh --resume
+```
+
+### 9. Final Acceptance & Shutdown
+
+Confirm `epoch=49`, `global_step=266000`, `verify_snapshot_reload_with_unpatched_agent()` PASS (`max_abs_diff == 0.0`, 855 tensors + external anchors) on both `weights-snapshot-step=146300.ckpt` and `weights-epoch=49-step=266000.ckpt`, run final Step 7 sync, verify durable archive SHA-256s, and immediately stop the runtime (`0 CU/h`).
