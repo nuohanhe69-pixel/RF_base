@@ -23,6 +23,7 @@ import gc
 import hashlib
 import json
 import lzma
+import multiprocessing
 import os
 import pickle
 import shutil
@@ -40,6 +41,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = SCRIPT_DIR.parent
 
 if __package__:
+    from .navtest_pdm_worker import init_pdm_worker, score_token_task
     from .navtest_stream_utils import (
         DEFAULT_DOWNLOAD_SOURCES,
         DEFAULT_PROXY,
@@ -72,6 +74,7 @@ if __package__:
 else:
     if str(SCRIPT_DIR) not in sys.path:
         sys.path.insert(0, str(SCRIPT_DIR))
+    from navtest_pdm_worker import init_pdm_worker, score_token_task
     from navtest_stream_utils import (
         DEFAULT_DOWNLOAD_SOURCES,
         DEFAULT_PROXY,
@@ -129,47 +132,48 @@ def _configure_geo_env() -> Dict[str, str]:
     return configure_geo_env()
 
 
-REPO_ROOT, DATA_ROOT, SAFETY_SCRIPT = _preparse_boot_paths(sys.argv[1:])
-TEST_LOGS_DIR = DATA_ROOT / "navsim_logs" / "test"
-INJECTED_GEO_ENV = _configure_geo_env()
+if __name__ != "__mp_main__":
+    REPO_ROOT, DATA_ROOT, SAFETY_SCRIPT = _preparse_boot_paths(sys.argv[1:])
+    TEST_LOGS_DIR = DATA_ROOT / "navsim_logs" / "test"
+    INJECTED_GEO_ENV = _configure_geo_env()
 
-FORBIDDEN_WRITE_ROOTS = compute_forbidden_write_roots(RFW_ROOT, DATA_ROOT, REPO_ROOT, PROJECT_ROOT)
+    FORBIDDEN_WRITE_ROOTS = compute_forbidden_write_roots(RFW_ROOT, DATA_ROOT, REPO_ROOT, PROJECT_ROOT)
 
-# Guarantee unpatched RFWorld is imported BEFORE anything else
-if str(REPO_ROOT) in sys.path:
-    sys.path.remove(str(REPO_ROOT))
-sys.path.insert(0, str(REPO_ROOT))
+    # Guarantee unpatched RFWorld is imported BEFORE anything else
+    if str(REPO_ROOT) in sys.path:
+        sys.path.remove(str(REPO_ROOT))
+    sys.path.insert(0, str(REPO_ROOT))
 
-os.environ["RFWORLD_DATA_ROOT"] = str(DATA_ROOT)
-os.environ["OPENSCENE_DATA_ROOT"] = str(DATA_ROOT)
-os.environ["NUPLAN_MAPS_ROOT"] = str(DATA_ROOT / "maps")
-os.environ["NUPLAN_MAP_VERSION"] = "nuplan-maps-v1.0"
-os.environ["NAVSIM_DEVKIT_ROOT"] = str(REPO_ROOT)
+    os.environ["RFWORLD_DATA_ROOT"] = str(DATA_ROOT)
+    os.environ["OPENSCENE_DATA_ROOT"] = str(DATA_ROOT)
+    os.environ["NUPLAN_MAPS_ROOT"] = str(DATA_ROOT / "maps")
+    os.environ["NUPLAN_MAP_VERSION"] = "nuplan-maps-v1.0"
+    os.environ["NAVSIM_DEVKIT_ROOT"] = str(REPO_ROOT)
 
-import navsim  # noqa: E402
-import numpy as np  # noqa: E402
-import pandas as pd  # noqa: E402
-import torch  # noqa: E402
-import torch.nn.functional as F  # noqa: E402
-from hydra.utils import instantiate  # noqa: E402
-from omegaconf import OmegaConf  # noqa: E402
+    import navsim  # noqa: E402
+    import numpy as np  # noqa: E402
+    import pandas as pd  # noqa: E402
+    import torch  # noqa: E402
+    import torch.nn.functional as F  # noqa: E402
+    from hydra.utils import instantiate  # noqa: E402
+    from omegaconf import OmegaConf  # noqa: E402
 
-from nuplan.planning.simulation.trajectory.trajectory_sampling import TrajectorySampling  # noqa: E402
+    from nuplan.planning.simulation.trajectory.trajectory_sampling import TrajectorySampling  # noqa: E402
 
-from navsim.agents.RFWorld.configs.default import RFWorldConfig  # noqa: E402
-from navsim.agents.RFWorld.RFWorld_agent import RFWorldAgent  # noqa: E402
-from navsim.common.dataclasses import SensorConfig, Trajectory  # noqa: E402
-from navsim.common.dataloader import MetricCacheLoader, SceneFilter, SceneLoader  # noqa: E402
-from navsim.evaluate.pdm_score import pdm_score  # noqa: E402
-from navsim.planning.metric_caching.metric_cache import MetricCache  # noqa: E402
+    from navsim.agents.RFWorld.configs.default import RFWorldConfig  # noqa: E402
+    from navsim.agents.RFWorld.RFWorld_agent import RFWorldAgent  # noqa: E402
+    from navsim.common.dataclasses import SensorConfig, Trajectory  # noqa: E402
+    from navsim.common.dataloader import MetricCacheLoader, SceneFilter, SceneLoader  # noqa: E402
+    from navsim.evaluate.pdm_score import pdm_score  # noqa: E402
+    from navsim.planning.metric_caching.metric_cache import MetricCache  # noqa: E402
 
-if __package__:
-    from .checkpoint_checks import EXPECTED_ANCHOR_SHA256, file_sha256, initialize_checked
-else:
-    from checkpoint_checks import EXPECTED_ANCHOR_SHA256, file_sha256, initialize_checked
+    if __package__:
+        from .checkpoint_checks import EXPECTED_ANCHOR_SHA256, file_sha256, initialize_checked
+    else:
+        from checkpoint_checks import EXPECTED_ANCHOR_SHA256, file_sha256, initialize_checked
 
-SCORING_CONFIG = REPO_ROOT / "navsim/planning/script/config/pdm_scoring/default_scoring_parameters.yaml"
-ANCHOR_PATH = DATA_ROOT / "planning" / "trajectory_anchors_1024.npy"
+    SCORING_CONFIG = REPO_ROOT / "navsim/planning/script/config/pdm_scoring/default_scoring_parameters.yaml"
+    ANCHOR_PATH = DATA_ROOT / "planning" / "trajectory_anchors_1024.npy"
 
 
 def log(msg: str) -> None:
@@ -527,62 +531,18 @@ def build_batch_metric_cache(
     log(f"[OK] Built metric_cache_batch in {time.time() - t0:.1f}s")
 
 
-_WORKER_SIM = None
-_WORKER_SCORER = None
-_WORKER_CANDIDATES: Tuple[int, ...] = (1024, 512, 256)
-
-
 def _init_pdm_worker(
     scoring_cfg_path: str, candidate_counts: Tuple[int, ...], repo_root_str: str
 ) -> None:
-    global _WORKER_SIM, _WORKER_SCORER, _WORKER_CANDIDATES
-    _configure_geo_env()
-    if repo_root_str not in sys.path:
-        sys.path.insert(0, repo_root_str)
-    _WORKER_CANDIDATES = candidate_counts
-    cfg = OmegaConf.load(scoring_cfg_path)
-    OmegaConf.resolve(cfg)
-    _WORKER_SIM = instantiate(cfg.simulator)
-    _WORKER_SCORER = instantiate(cfg.scorer)
-    assert _WORKER_SIM.proposal_sampling == _WORKER_SCORER.proposal_sampling
+    """Backwards-compatible wrapper delegating to spawn-safe `navtest_pdm_worker.init_pdm_worker`."""
+    init_pdm_worker(repo_root_str, scoring_cfg_path, candidate_counts)
 
 
 def _score_token_task(
     task: Tuple[str, str, Dict[int, np.ndarray]]
 ) -> Tuple[str, Dict[int, Dict[str, Any]]]:
-    token, cache_path, traj_by_n = task
-    out: Dict[int, Dict[str, Any]] = {}
-    try:
-        with lzma.open(cache_path, "rb") as f:
-            metric_cache: MetricCache = pickle.load(f)
-
-        computed: List[Tuple[np.ndarray, Dict[str, Any]]] = []
-        for n in _WORKER_CANDIDATES:
-            poses = traj_by_n[n]
-            reused = None
-            for prev_poses, prev_dict in computed:
-                if np.array_equal(poses, prev_poses):
-                    reused = dict(prev_dict)
-                    break
-            if reused is not None:
-                out[n] = reused
-            else:
-                pdm_res = pdm_score(
-                    metric_cache=metric_cache,
-                    model_trajectory=Trajectory(poses),
-                    future_sampling=_WORKER_SIM.proposal_sampling,
-                    simulator=_WORKER_SIM,
-                    scorer=_WORKER_SCORER,
-                )
-                row = {"token": token, "valid": True}
-                row.update(asdict(pdm_res))
-                computed.append((poses, row))
-                out[n] = dict(row)
-    except Exception:
-        tb = traceback.format_exc()
-        for n in _WORKER_CANDIDATES:
-            out[n] = {"token": token, "valid": False, "error": tb}
-    return token, out
+    """Backwards-compatible wrapper delegating to spawn-safe `navtest_pdm_worker.score_token_task`."""
+    return score_token_task(task)
 
 
 def load_rfworld_agent_gpu(checkpoint_path: Path) -> RFWorldAgent:
@@ -754,12 +714,14 @@ def evaluate_ready_logs(
     per_log_rows: Dict[str, Dict[int, List[Dict[str, Any]]]] = {
         l: {n: [] for n in candidate_counts} for l in ready_logs
     }
+    mp_ctx = multiprocessing.get_context("spawn")
     with ProcessPoolExecutor(
         max_workers=pdm_workers,
-        initializer=_init_pdm_worker,
-        initargs=(scoring_cfg_path, candidate_counts, str(REPO_ROOT)),
+        mp_context=mp_ctx,
+        initializer=init_pdm_worker,
+        initargs=(str(REPO_ROOT), scoring_cfg_path, candidate_counts),
     ) as pool:
-        for tok, res_by_n in pool.map(_score_token_task, scoring_tasks, chunksize=8):
+        for tok, res_by_n in pool.map(score_token_task, scoring_tasks, chunksize=8):
             lname = token_to_log[tok]
             for n in candidate_counts:
                 if not res_by_n[n].get("valid", False):

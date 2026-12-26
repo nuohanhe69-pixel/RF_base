@@ -1347,3 +1347,24 @@ def validate_eval_root_manifest_stdlib(
             if any(eval_root.glob(pattern)):
                 raise RuntimeError(f"Unbound evaluation results in {eval_root}. Choose a new --eval-root.")
     return False
+
+
+def bind_eval_root_manifest_stdlib(
+    eval_root: Path,
+    expected_identity: Dict[str, Any],
+) -> bool:
+    """
+    Validate or atomically write `<eval_root>/evaluation_manifest.json` with exact
+    byte/schema parity to `eval_navtest_orig.bind_eval_root()`.
+
+    Returns True if a new manifest was written, False if an identical manifest already existed.
+    Raises RuntimeError if an existing manifest differs or unbound evaluation artifacts exist.
+    """
+    already_exists = validate_eval_root_manifest_stdlib(
+        eval_root, expected_identity, require_exists=False
+    )
+    if already_exists:
+        return False
+    eval_root.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(eval_root / "evaluation_manifest.json", expected_identity)
+    return True

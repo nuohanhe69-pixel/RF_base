@@ -43,6 +43,7 @@ if __package__:
         METRIC_COLS,
         SourceSpec,
         atomic_write_json,
+        bind_eval_root_manifest_stdlib,
         compute_forbidden_write_roots,
         configure_geo_env,
         default_log,
@@ -70,6 +71,7 @@ else:
         METRIC_COLS,
         SourceSpec,
         atomic_write_json,
+        bind_eval_root_manifest_stdlib,
         compute_forbidden_write_roots,
         configure_geo_env,
         default_log,
@@ -293,6 +295,36 @@ def _save_shard_state(state_path: Path, shards: Dict[str, Dict[str, Any]]) -> No
             "shards": shards,
         },
     )
+
+
+def bind_eval_root_manifests(
+    targets: Sequence[TargetSpec],
+    identities: Dict[str, Dict[str, Any]],
+    *,
+    log_fn: Callable[[str], None] = default_log,
+) -> Dict[str, bool]:
+    """
+    Validate every target eval_root first, then atomically write
+    `<eval_root>/evaluation_manifest.json` for targets where it does not yet exist.
+    Refuses mismatches or unbound existing results before writing anything.
+    """
+    existing: Dict[str, bool] = {}
+    for t in targets:
+        existing[t.label] = validate_eval_root_manifest_stdlib(
+            t.eval_root, identities[t.label], require_exists=False
+        )
+
+    newly_bound: Dict[str, bool] = {}
+    for t in targets:
+        mpath = t.eval_root / "evaluation_manifest.json"
+        if existing[t.label]:
+            newly_bound[t.label] = False
+            log_fn(f"[STEP 0 MANIFEST] target={t.label}: verified existing {mpath}")
+        else:
+            wrote = bind_eval_root_manifest_stdlib(t.eval_root, identities[t.label])
+            newly_bound[t.label] = wrote
+            log_fn(f"[STEP 0 MANIFEST] target={t.label}: bound {mpath}")
+    return newly_bound
 
 
 def compute_union_resume_state(
@@ -632,6 +664,11 @@ def run_multi_eval(
             "rfworld_tree_sha256": shared_tree_sha,
             "identities": identities,
         }
+
+    # Immediately validate/bind `<eval_root>/evaluation_manifest.json` for every target right
+    # after Step 0 succeeds (before any shard download starts), matching
+    # `eval_navtest_orig.bind_eval_root()` byte-for-byte.
+    bind_eval_root_manifests(targets, identities, log_fn=log_fn)
 
     # Step 1: Union-Resume across all targets
     blobs_dir = stage_dir / "blobs"

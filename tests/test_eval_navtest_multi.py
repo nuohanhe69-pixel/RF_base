@@ -8,10 +8,15 @@ inside Server A `conda_env`.
 """
 from __future__ import annotations
 
+import ast
 import hashlib
+import importlib.util
 import io
 import json
+import lzma
+import multiprocessing
 import os
+import pickle
 import py_compile
 import re
 import subprocess
@@ -20,6 +25,7 @@ import tarfile
 import tempfile
 import threading
 import unittest
+from concurrent.futures import ProcessPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -33,6 +39,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from orig_run import eval_navtest_multi as multi  # noqa: E402
+from orig_run import navtest_pdm_worker as pdm_worker  # noqa: E402
 from orig_run import navtest_stream_utils as utils  # noqa: E402
 
 
@@ -1266,167 +1273,632 @@ for log_name in only_logs:
         self.assertTrue((stage / "blobs" / "logA" / "CAM_F0" / "a.jpg").is_file())
         self.assertTrue((stage / "metric_cache_batch").is_dir())
 
+    def test_step0_binds_eval_root_manifest_before_shard0_download_and_matches_orig(self):
+        # 1. --check-only MUST NOT bind or create <eval_root>/evaluation_manifest.json
+        eval_chk1 = self.work / "eval_chk_only_1"
+        eval_chk2 = self.work / "eval_chk_only_2"
+        stage_chk = self.work / "stage_chk_only"
+        res_chk = self._run_multi(eval_chk1, eval_chk2, stage_chk, extra_args=["--check-only"])
+        self.assertEqual(res_chk["mode"], "check_only")
+        self.assertFalse((eval_chk1 / "evaluation_manifest.json").exists())
+        self.assertFalse((eval_chk2 / "evaluation_manifest.json").exists())
+
+        # 2. Normal run: even if Shard 0 download fails immediately, Step 0 MUST have already
+        #    bound <eval_root>/evaluation_manifest.json for EVERY target before any shard download!
+        eval1 = self.work / "eval_step0_bind_1"
+        eval2 = self.work / "eval_step0_bind_2"
+        stage = self.work / "stage_step0_bind"
+        self.srv.fail_paths["/s1/camera_0.tgz"] = 502
+        self.child_calls_log.write_text("", encoding="utf-8")
+        try:
+            with self.assertRaisesRegex(RuntimeError, "502"):
+                self._run_multi(eval1, eval2, stage, extra_args=["--end-shard", "0"])
+        finally:
+            self.srv.fail_paths.pop("/s1/camera_0.tgz", None)
+
+        # Confirm NO Shard 0 child eval ran yet, yet manifests are ALREADY bound on disk!
+        calls = [
+            json.loads(line) for line in self.child_calls_log.read_text(encoding="utf-8").splitlines()
+        ]
+        self.assertEqual([c for c in calls if not c["check_only"] and not c["finalize_only"]], [])
+
+        exp_id1 = self._identity_for(self.ckpt1, [1024])
+        exp_id2 = self._identity_for(self.ckpt2, [1024])
+        m1_path = eval1 / "evaluation_manifest.json"
+        m2_path = eval2 / "evaluation_manifest.json"
+        self.assertTrue(m1_path.is_file())
+        self.assertTrue(m2_path.is_file())
+        self.assertEqual(json.loads(m1_path.read_text(encoding="utf-8")), exp_id1)
+        self.assertEqual(json.loads(m2_path.read_text(encoding="utf-8")), exp_id2)
+
+        # 3. Verify exact byte & schema parity with eval_navtest_orig.bind_eval_root() and that
+        #    eval_navtest_orig.bind_eval_root() accepts the pre-bound manifest with zero mismatch!
+        mod = _import_eval_navtest_orig_with_stubs()
+        orig_ref_dir = self.work / "orig_bind_ref"
+        mod.bind_eval_root(orig_ref_dir, exp_id1)
+        self.assertEqual(
+            m1_path.read_bytes(),
+            (orig_ref_dir / "evaluation_manifest.json").read_bytes(),
+        )
+        # Must accept pre-bound full-run manifest in both check_only and normal bind calls
+        mod.bind_eval_root(eval1, exp_id1, check_only=True)
+        mod.bind_eval_root(eval1, exp_id1, check_only=False)
+
+        # Must also accept pre-bound --max-logs manifest when Shard 0 child runs
+        eval_dry = self.work / "eval_step0_dry"
+        dry_id = self._identity_for(self.ckpt1, [1024], max_logs=1)
+        utils.bind_eval_root_manifest_stdlib(eval_dry, dry_id)
+        mod.bind_eval_root(eval_dry, dry_id, check_only=True, allow_existing_max_logs=True)
+        mod.bind_eval_root(eval_dry, dry_id, check_only=False, allow_existing_max_logs=True)
+
+        # 4. Transactional mismatch & unbound-results refusal in bind_eval_root_manifests
+        eval_fresh = self.work / "eval_tx_fresh"
+        eval_mismatch = self.work / "eval_tx_mismatch"
+        eval_mismatch.mkdir()
+        (eval_mismatch / "evaluation_manifest.json").write_text(
+            json.dumps({**exp_id2, "checkpoint_sha256": "wrong-sha"}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        t_fresh = multi.TargetSpec("ep49", self.ckpt1, eval_fresh)
+        t_bad = multi.TargetSpec("step146300", self.ckpt2, eval_mismatch)
+        with self.assertRaisesRegex(RuntimeError, "checkpoint_sha256"):
+            multi.bind_eval_root_manifests(
+                [t_fresh, t_bad], {"ep49": exp_id1, "step146300": exp_id2}, log_fn=lambda _: None
+            )
+        # Because validation runs across all targets before writing, eval_fresh must remain untouched
+        self.assertFalse((eval_fresh / "evaluation_manifest.json").exists())
+
+        eval_unbound = self.work / "eval_tx_unbound"
+        (eval_unbound / "scores_1024").mkdir(parents=True)
+        (eval_unbound / "scores_1024" / "logA.csv").write_text("stale\n", encoding="utf-8")
+        with self.assertRaisesRegex(RuntimeError, "Unbound"):
+            multi.bind_eval_root_manifests(
+                [multi.TargetSpec("ep49", self.ckpt1, eval_unbound)],
+                {"ep49": exp_id1},
+                log_fn=lambda _: None,
+            )
+        self.assertFalse((eval_unbound / "evaluation_manifest.json").exists())
+
+
+def _import_eval_navtest_orig_with_stubs():
+    stub_names = [
+        "navsim",
+        "navsim.agents",
+        "navsim.agents.RFWorld",
+        "navsim.agents.RFWorld.configs",
+        "navsim.agents.RFWorld.configs.default",
+        "navsim.agents.RFWorld.RFWorld_agent",
+        "navsim.common",
+        "navsim.common.dataclasses",
+        "navsim.common.dataloader",
+        "navsim.evaluate",
+        "navsim.evaluate.pdm_score",
+        "navsim.planning",
+        "navsim.planning.metric_caching",
+        "navsim.planning.metric_caching.metric_cache",
+        "nuplan",
+        "nuplan.planning",
+        "nuplan.planning.simulation",
+        "nuplan.planning.simulation.trajectory",
+        "nuplan.planning.simulation.trajectory.trajectory_sampling",
+        "hydra",
+        "hydra.utils",
+        "omegaconf",
+        "numpy",
+        "pandas",
+        "torch",
+        "torch.nn",
+        "torch.nn.functional",
+    ]
+    missing_stubs = {name: MagicMock() for name in stub_names if name not in sys.modules}
+    if "navsim" in missing_stubs:
+        missing_stubs["navsim"].__file__ = str(RFWORLD_DIR / "navsim" / "__init__.py")
+    with patch.dict(sys.modules, missing_stubs), patch.dict(os.environ), patch.object(
+        sys, "path", sys.path.copy()
+    ):
+        import importlib
+        if "orig_run.eval_navtest_orig" in sys.modules:
+            mod = sys.modules["orig_run.eval_navtest_orig"]
+        else:
+            mod = importlib.import_module("orig_run.eval_navtest_orig")
+        if not hasattr(mod.navsim, "__file__"):
+            mod.navsim.__file__ = str(RFWORLD_DIR / "navsim" / "__init__.py")
+        return mod
+
+
+class TestSpawnSafePdmWorker(unittest.TestCase):
+    def test_navtest_pdm_worker_no_top_level_torch_and_runs_in_spawn_pool(self):
+        # 1. Fresh Python subprocess import check (both package & script modes):
+        #    importing navtest_pdm_worker MUST NOT import torch
+        for py_path, imp_stmt in (
+            (str(REPO_ROOT), "import orig_run.navtest_pdm_worker as w"),
+            (str(ORIG_RUN), "import navtest_pdm_worker as w"),
+        ):
+            env = os.environ.copy()
+            env["PYTHONPATH"] = py_path
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    "-c",
+                    (
+                        "import sys; "
+                        f"{imp_stmt}; "
+                        "assert 'torch' not in sys.modules, 'torch imported at top level!'; "
+                        "assert 'torch.cuda' not in sys.modules; "
+                        "assert callable(w.init_pdm_worker) and callable(w.score_token_task)"
+                    ),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"{imp_stmt} failed:\nstdout={proc.stdout}\nstderr={proc.stderr}")
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(REPO_ROOT)
+
+        # 2. Static source check: navtest_pdm_worker.py never directly imports torch or calls CUDA
+        worker_src = (ORIG_RUN / "navtest_pdm_worker.py").read_text(encoding="utf-8")
+        worker_tree = ast.parse(worker_src)
+        for node in ast.walk(worker_tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertNotEqual(alias.name.split(".")[0], "torch")
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                self.assertNotEqual(node.module.split(".")[0], "torch")
+        self.assertNotIn("torch.cuda", worker_src)
+
+        # 3. Verify eval_navtest_orig.py __mp_main__ guard prevents spawned children from importing torch
+        mp_main_proc = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                "-c",
+                (
+                    "import runpy, sys; "
+                    f"runpy.run_path({str(ORIG_RUN / 'eval_navtest_orig.py')!r}, run_name='__mp_main__'); "
+                    "assert 'torch' not in sys.modules, 'torch imported in __mp_main__!'; "
+                    "assert 'pandas' not in sys.modules, 'pandas imported in __mp_main__!'; "
+                    "assert 'navsim' not in sys.modules, 'navsim imported in __mp_main__!'"
+                ),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            mp_main_proc.returncode,
+            0,
+            msg=f"__mp_main__ check failed:\nstdout={mp_main_proc.stdout}\nstderr={mp_main_proc.stderr}",
+        )
+
+        # 4. Real ProcessPoolExecutor(mp_context=multiprocessing.get_context("spawn")) end-to-end test!
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            fake_repo = td_p / "fake_rfworld"
+            (fake_repo / "navsim" / "common").mkdir(parents=True)
+            (fake_repo / "navsim" / "evaluate").mkdir(parents=True)
+            (fake_repo / "navsim" / "__init__.py").write_text("", encoding="utf-8")
+            (fake_repo / "navsim" / "common" / "__init__.py").write_text("", encoding="utf-8")
+            (fake_repo / "navsim" / "evaluate" / "__init__.py").write_text("", encoding="utf-8")
+
+            # Fake simulator/scorer inside fake_repo (works with BOTH real Hydra/OmegaConf on
+            # Server A and pure-stdlib shims on macOS host Python without ML packages).
+            (fake_repo / "navsim" / "fake_pdm.py").write_text(
+                "class FakeSim:\n"
+                "    def __init__(self, proposal_sampling):\n"
+                "        self.proposal_sampling = proposal_sampling\n"
+                "class FakeScorer:\n"
+                "    def __init__(self, proposal_sampling):\n"
+                "        self.proposal_sampling = proposal_sampling\n",
+                encoding="utf-8",
+            )
+            (fake_repo / "navsim" / "common" / "dataclasses.py").write_text(
+                "from dataclasses import dataclass\n"
+                "@dataclass\n"
+                "class Trajectory:\n"
+                "    poses: object\n"
+                "@dataclass\n"
+                "class PDMResults:\n"
+                "    no_at_fault_collisions: float\n"
+                "    drivable_area_compliance: float\n"
+                "    driving_direction_compliance: float\n"
+                "    ego_progress: float\n"
+                "    time_to_collision_within_bound: float\n"
+                "    comfort: float\n"
+                "    score: float\n"
+                "    worker_pid: int\n"
+                "    omp: str\n"
+                "    openblas: str\n"
+                "    mkl: str\n"
+                "    cuda_vis: str\n"
+                "    torch_loaded: bool\n"
+                "    sys_path0: str\n"
+                "    call_count: int\n",
+                encoding="utf-8",
+            )
+            (fake_repo / "navsim" / "evaluate" / "pdm_score.py").write_text(
+                "import os, sys\n"
+                "from navsim.common.dataclasses import PDMResults\n"
+                "_CALLS = 0\n"
+                "def pdm_score(metric_cache, model_trajectory, future_sampling, simulator, scorer):\n"
+                "    global _CALLS\n"
+                "    _CALLS += 1\n"
+                "    base = float(metric_cache['base']) + float(model_trajectory.poses[0][0])\n"
+                "    return PDMResults(\n"
+                "        no_at_fault_collisions=1.0,\n"
+                "        drivable_area_compliance=1.0,\n"
+                "        driving_direction_compliance=1.0,\n"
+                "        ego_progress=base,\n"
+                "        time_to_collision_within_bound=1.0,\n"
+                "        comfort=1.0,\n"
+                "        score=base,\n"
+                "        worker_pid=os.getpid(),\n"
+                "        omp=os.environ.get('OMP_NUM_THREADS', ''),\n"
+                "        openblas=os.environ.get('OPENBLAS_NUM_THREADS', ''),\n"
+                "        mkl=os.environ.get('MKL_NUM_THREADS', ''),\n"
+                "        cuda_vis=os.environ.get('CUDA_VISIBLE_DEVICES', 'UNSET'),\n"
+                "        torch_loaded=('torch' in sys.modules),\n"
+                "        sys_path0=sys.path[0],\n"
+                "        call_count=_CALLS,\n"
+                "    )\n",
+                encoding="utf-8",
+            )
+
+            # Provide tiny pure-stdlib shims ONLY when numpy/omegaconf/hydra are absent (macOS host)
+            if importlib.util.find_spec("numpy") is None:
+                (fake_repo / "numpy.py").write_text(
+                    "def array_equal(a, b):\n"
+                    "    return a == b\n",
+                    encoding="utf-8",
+                )
+            if importlib.util.find_spec("omegaconf") is None:
+                (fake_repo / "omegaconf.py").write_text(
+                    "from types import SimpleNamespace\n"
+                    "class OmegaConf:\n"
+                    "    @staticmethod\n"
+                    "    def load(path):\n"
+                    "        return SimpleNamespace(\n"
+                    "            simulator={'_target_': 'navsim.fake_pdm.FakeSim', 'proposal_sampling': {'step': 0.1}},\n"
+                    "            scorer={'_target_': 'navsim.fake_pdm.FakeScorer', 'proposal_sampling': {'step': 0.1}},\n"
+                    "        )\n"
+                    "    @staticmethod\n"
+                    "    def resolve(cfg):\n"
+                    "        return cfg\n",
+                    encoding="utf-8",
+                )
+            if importlib.util.find_spec("hydra") is None:
+                (fake_repo / "hydra").mkdir(parents=True)
+                (fake_repo / "hydra" / "__init__.py").write_text("", encoding="utf-8")
+                (fake_repo / "hydra" / "utils.py").write_text(
+                    "import importlib\n"
+                    "def instantiate(cfg):\n"
+                    "    target = cfg['_target_']\n"
+                    "    mod_name, cls_name = target.rsplit('.', 1)\n"
+                    "    cls = getattr(importlib.import_module(mod_name), cls_name)\n"
+                    "    kwargs = {k: v for k, v in cfg.items() if k != '_target_'}\n"
+                    "    return cls(**kwargs)\n",
+                    encoding="utf-8",
+                )
+
+            scoring_yaml = fake_repo / "default_scoring_parameters.yaml"
+            scoring_yaml.write_text(
+                "proposal_sampling:\n"
+                "  step: 0.1\n"
+                "simulator:\n"
+                "  _target_: navsim.fake_pdm.FakeSim\n"
+                "  proposal_sampling: ${proposal_sampling}\n"
+                "scorer:\n"
+                "  _target_: navsim.fake_pdm.FakeScorer\n"
+                "  proposal_sampling: ${proposal_sampling}\n",
+                encoding="utf-8",
+            )
+
+            cache_paths = []
+            for idx in range(3):
+                cp = td_p / f"tok_{idx}.gz"
+                with lzma.open(cp, "wb") as f:
+                    pickle.dump({"base": 0.5 + 0.1 * idx}, f)
+                cache_paths.append(cp)
+
+            # Use numpy arrays when numpy is installed, plain nested lists on pure-stdlib host
+            if importlib.util.find_spec("numpy") is not None:
+                import numpy as real_np  # type: ignore
+
+                def _pose(val: float):
+                    return real_np.array([[val, 0.0, 0.0]], dtype=real_np.float32)
+            else:
+                def _pose(val: float):
+                    return [[val, 0.0, 0.0]]
+
+            tasks = [
+                (
+                    f"tok_{i}",
+                    str(cache_paths[i]),
+                    {1024: _pose(0.25), 512: _pose(0.25), 256: _pose(0.10)},
+                )
+                for i in range(3)
+            ]
+
+            mp_ctx = multiprocessing.get_context("spawn")
+            with ProcessPoolExecutor(
+                max_workers=2,
+                mp_context=mp_ctx,
+                initializer=pdm_worker.init_pdm_worker,
+                initargs=(str(fake_repo), str(scoring_yaml), (1024, 512, 256)),
+            ) as pool:
+                results = list(pool.map(pdm_worker.score_token_task, tasks, chunksize=1))
+
+            self.assertEqual([tok for tok, _ in results], ["tok_0", "tok_1", "tok_2"])
+            parent_pid = os.getpid()
+            for idx, (tok, res_by_n) in enumerate(results):
+                for n in (1024, 512, 256):
+                    row = res_by_n[n]
+                    self.assertTrue(row["valid"], msg=f"Unexpected failure for {tok} N={n}: {row}")
+                    self.assertNotEqual(row["worker_pid"], parent_pid)
+                    self.assertEqual(row["omp"], "1")
+                    self.assertEqual(row["openblas"], "1")
+                    self.assertEqual(row["mkl"], "1")
+                    self.assertEqual(row["cuda_vis"], "")
+                    self.assertFalse(row["torch_loaded"])
+                    self.assertEqual(row["sys_path0"], str(fake_repo.resolve()))
+                # Identical poses for 1024 and 512 must reuse the same pdm_score computation
+                self.assertEqual(res_by_n[1024]["call_count"], res_by_n[512]["call_count"])
+                self.assertNotEqual(res_by_n[1024]["call_count"], res_by_n[256]["call_count"])
+                self.assertAlmostEqual(res_by_n[1024]["score"], 0.5 + 0.1 * idx + 0.25, places=5)
+                self.assertAlmostEqual(res_by_n[256]["score"], 0.5 + 0.1 * idx + 0.10, places=5)
+
+    def test_eval_navtest_orig_uses_spawn_context_source_and_runtime(self):
+        # 1. Source/AST check: eval_navtest_orig.py uses spawn mp_context and zero fork pools
+        orig_src = (ORIG_RUN / "eval_navtest_orig.py").read_text(encoding="utf-8")
+        multi_src = (ORIG_RUN / "eval_navtest_multi.py").read_text(encoding="utf-8")
+        self.assertIn('multiprocessing.get_context("spawn")', orig_src)
+        self.assertNotIn('get_context("fork")', orig_src)
+        self.assertNotIn("multiprocessing.Pool", orig_src)
+        self.assertNotIn("ProcessPoolExecutor", multi_src)
+        self.assertNotIn("multiprocessing.Pool", multi_src)
+
+        tree = ast.parse(orig_src)
+        ppe_calls = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "ProcessPoolExecutor"
+        ]
+        self.assertEqual(len(ppe_calls), 1)
+        kw_names = {kw.arg for kw in ppe_calls[0].keywords}
+        self.assertIn("mp_context", kw_names)
+        self.assertIn("initializer", kw_names)
+        self.assertIn("initargs", kw_names)
+
+        # 2. Runtime check inside evaluate_ready_logs(): captures exact mp_context/initializer/initargs
+        mod = _import_eval_navtest_orig_with_stubs()
+        captured: Dict[str, Any] = {}
+
+        class FakePool:
+            def __init__(self, **kwargs):
+                captured["pool_kwargs"] = kwargs
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def map(self, fn, tasks, chunksize=1):
+                captured["map_fn"] = fn
+                captured["map_tasks"] = list(tasks)
+                return [
+                    (
+                        tok,
+                        {
+                            1024: {
+                                "token": tok,
+                                "valid": True,
+                                **{c: 0.9 for c in utils.METRIC_COLS},
+                            }
+                        },
+                    )
+                    for tok, _, _ in captured["map_tasks"]
+                ]
+
+        class FakeVec:
+            def __init__(self, vals):
+                self._vals = list(vals)
+
+            def __iadd__(self, other):
+                self._vals = [a + b for a, b in zip(self._vals, other._vals)]
+                return self
+
+            def tolist(self):
+                return list(self._vals)
+
+        fake_np = MagicMock()
+        fake_np.zeros.side_effect = lambda n, dtype=None: FakeVec([0.0] * int(n))
+        fake_np.asarray.side_effect = lambda x, dtype=None: FakeVec(x)
+
+        class FakeDf:
+            def to_csv(self, path, index=False):
+                Path(path).write_text("token,valid,score\ntok0,True,0.9\n", encoding="utf-8")
+
+        fake_pd = MagicMock()
+        fake_pd.DataFrame.return_value = FakeDf()
+
+        fake_cache_loader = MagicMock()
+        fake_cache_loader.metric_cache_paths = {"tok0": Path("/tmp/tok0.gz")}
+        fake_scene_loader = MagicMock()
+        fake_scene_loader.get_agent_input_from_token.return_value = object()
+        fake_agent = MagicMock()
+        fake_agent.slice_indices = [0, 1, 2, 3]
+        fake_agent.get_feature_builders.return_value = []
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            eval_root = td_p / "eval_out"
+            blobs_dir = td_p / "blobs"
+            cache_dir = td_p / "cache"
+            blobs_dir.mkdir()
+            cache_dir.mkdir()
+            gstat = {
+                "var_pop": [0.1] * 9,
+                "var_sample": [0.1] * 9,
+                "mean": [1.0] * 9,
+                "ratio_gt1": [0.5] * 9,
+            }
+            with patch.object(mod, "log"), \
+                    patch.object(mod, "MetricCacheLoader", return_value=fake_cache_loader), \
+                    patch.object(mod, "OmegaConf"), \
+                    patch.object(mod, "instantiate", return_value=MagicMock()), \
+                    patch.object(mod, "SceneLoader", return_value=fake_scene_loader), \
+                    patch.object(mod, "build_streaming_sensor_config", return_value=MagicMock()), \
+                    patch.object(mod, "infer_token_all_candidates", return_value=({1024: [[0.0, 0.0, 0.0]]}, gstat)), \
+                    patch.object(mod, "validate_score_rows"), \
+                    patch.object(mod, "ProcessPoolExecutor", side_effect=FakePool), \
+                    patch.object(mod, "pd", fake_pd), \
+                    patch.object(mod, "np", fake_np), \
+                    patch.object(mod, "torch", MagicMock()):
+                mod.evaluate_ready_logs(
+                    eval_root,
+                    blobs_dir,
+                    cache_dir,
+                    ["logA"],
+                    {"logA": ["tok0"]},
+                    fake_agent,
+                    candidate_counts=(1024,),
+                    pdm_workers=2,
+                    build_cache=False,
+                    cleanup_staged=False,
+                )
+
+        pool_kw = captured["pool_kwargs"]
+        self.assertIn("mp_context", pool_kw)
+        self.assertEqual(pool_kw["mp_context"].get_start_method(), "spawn")
+        self.assertIs(pool_kw["initializer"], mod.init_pdm_worker)
+        self.assertEqual(pool_kw["initargs"], (str(mod.REPO_ROOT), str(mod.SCORING_CONFIG), (1024,)))
+        self.assertIs(captured["map_fn"], mod.score_token_task)
+
 
 class TestEvalOrigCliAndStaticInvariants(unittest.TestCase):
     def test_eval_navtest_orig_cli_and_staged_arg_guards(self):
-        # Load eval_navtest_orig with pure-stdlib stubs if ML libs are absent (macOS host Python)
-        stub_names = [
-            "navsim",
-            "navsim.agents",
-            "navsim.agents.RFWorld",
-            "navsim.agents.RFWorld.configs",
-            "navsim.agents.RFWorld.configs.default",
-            "navsim.agents.RFWorld.RFWorld_agent",
-            "navsim.common",
-            "navsim.common.dataclasses",
-            "navsim.common.dataloader",
-            "navsim.evaluate",
-            "navsim.evaluate.pdm_score",
-            "navsim.planning",
-            "navsim.planning.metric_caching",
-            "navsim.planning.metric_caching.metric_cache",
-            "nuplan",
-            "nuplan.planning",
-            "nuplan.planning.simulation",
-            "nuplan.planning.simulation.trajectory",
-            "nuplan.planning.simulation.trajectory.trajectory_sampling",
-            "hydra",
-            "hydra.utils",
-            "omegaconf",
-            "numpy",
-            "pandas",
-            "torch",
-            "torch.nn",
-            "torch.nn.functional",
-        ]
-        missing_stubs = {name: MagicMock() for name in stub_names if name not in sys.modules}
-        if "navsim" in missing_stubs:
-            missing_stubs["navsim"].__file__ = str(RFWORLD_DIR / "navsim" / "__init__.py")
-        with patch.dict(sys.modules, missing_stubs), patch.dict(os.environ), patch.object(
-            sys, "path", sys.path.copy()
-        ):
-            import importlib
-            if "orig_run.eval_navtest_orig" in sys.modules:
-                mod = sys.modules["orig_run.eval_navtest_orig"]
-            else:
-                mod = importlib.import_module("orig_run.eval_navtest_orig")
-            if not hasattr(mod.navsim, "__file__"):
-                mod.navsim.__file__ = str(RFWORLD_DIR / "navsim" / "__init__.py")
+        mod = _import_eval_navtest_orig_with_stubs()
 
-            parser = mod.build_arg_parser()
-            ns = parser.parse_args(["--checkpoint", "a.ckpt", "--eval-root", "/tmp/x"])
-            self.assertEqual(ns.download_sources, "modelscope,hf-mirror")
-            self.assertEqual(ns.proxy, utils.DEFAULT_PROXY)
-            self.assertIsNone(ns.hf_endpoint)
-            self.assertIsNone(ns.external_blobs_dir)
-            self.assertIsNone(ns.external_metric_cache_dir)
-            self.assertIsNone(ns.only_logs)
-            self.assertFalse(ns.skip_finalize)
-            self.assertFalse(ns.finalize_only)
+        parser = mod.build_arg_parser()
+        ns = parser.parse_args(["--checkpoint", "a.ckpt", "--eval-root", "/tmp/x"])
+        self.assertEqual(ns.download_sources, "modelscope,hf-mirror")
+        self.assertEqual(ns.proxy, utils.DEFAULT_PROXY)
+        self.assertIsNone(ns.hf_endpoint)
+        self.assertIsNone(ns.external_blobs_dir)
+        self.assertIsNone(ns.external_metric_cache_dir)
+        self.assertIsNone(ns.only_logs)
+        self.assertFalse(ns.skip_finalize)
+        self.assertFalse(ns.finalize_only)
 
-            # Half-configured external staged flags must fail fast
-            with self.assertRaisesRegex(ValueError, "provided together"):
-                mod.main(
-                    [
-                        "--checkpoint", "a.ckpt",
-                        "--eval-root", "/tmp/x",
-                        "--external-blobs-dir", "/tmp/b",
-                    ]
-                )
-            # --finalize-only combined with --skip-finalize must fail fast
-            with self.assertRaisesRegex(ValueError, "cannot be combined"):
-                mod.main(
-                    [
-                        "--checkpoint", "a.ckpt",
-                        "--eval-root", "/tmp/x",
+        # Half-configured external staged flags must fail fast
+        with self.assertRaisesRegex(ValueError, "provided together"):
+            mod.main(
+                [
+                    "--checkpoint", "a.ckpt",
+                    "--eval-root", "/tmp/x",
+                    "--external-blobs-dir", "/tmp/b",
+                ]
+            )
+        # --finalize-only combined with --skip-finalize must fail fast
+        with self.assertRaisesRegex(ValueError, "cannot be combined"):
+            mod.main(
+                [
+                    "--checkpoint", "a.ckpt",
+                    "--eval-root", "/tmp/x",
+                    "--finalize-only",
+                    "--skip-finalize",
+                ]
+            )
+
+        # Verify staged mode does NOT call download, build_batch_metric_cache, or delete external staged dirs,
+        # and --check-only --dump-manifest writes expected identity + log manifest!
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            ckpt = td_p / "m.ckpt"
+            ckpt.write_bytes(b"weights")
+            anchor = td_p / "anchors.npy"
+            anchor.write_bytes(b"anchors")
+            eval_root = td_p / "eval_out"
+            ext_blobs = td_p / "ext_blobs"
+            ext_cache = td_p / "ext_cache"
+            (ext_blobs / "logA" / "CAM_F0").mkdir(parents=True)
+            (ext_blobs / "logA" / "CAM_F0" / "0.jpg").write_bytes(b"img")
+            ext_cache.mkdir(parents=True)
+            dump_p = td_p / "dump.json"
+
+            tokens = {"logA": ["t0"], "logB": ["t1"]}
+            req_files = {"logA": {"logA/CAM_F0/0.jpg"}, "logB": {"logB/CAM_F0/0.jpg"}}
+            anchor_sha = utils.file_sha256(anchor)
+
+            with patch.object(mod, "log"), \
+                    patch.object(mod, "verify_unpatched_repo_and_imports", return_value="tree-sha"), \
+                    patch.object(mod, "ANCHOR_PATH", anchor), \
+                    patch.object(mod, "EXPECTED_ANCHOR_SHA256", anchor_sha), \
+                    patch.object(mod, "SCORING_CONFIG", anchor), \
+                    patch.object(mod, "run_safety_guard", return_value={}), \
+                    patch.object(mod, "build_navtest_manifest", return_value=(None, tokens, req_files)), \
+                    patch.object(mod, "load_rfworld_agent_gpu", return_value=MagicMock()), \
+                    patch.object(mod, "is_log_completed", return_value=False), \
+                    patch.object(mod, "stream_shard_with_fallback") as mock_dl, \
+                    patch.object(mod, "evaluate_ready_logs") as mock_eval, \
+                    patch.object(mod, "aggregate_progress", return_value={
+                        "completed_logs": 1, "completed_tokens": 1, "metrics_pct": {"1024": {}}
+                    }):
+                # 1. --check-only --dump-manifest
+                mod.main([
+                    "--checkpoint", str(ckpt),
+                    "--eval-root", str(eval_root),
+                    "--candidate-counts", "1024",
+                    "--check-only",
+                    "--dump-manifest", str(dump_p),
+                ])
+                self.assertTrue(dump_p.is_file())
+                dumped = json.loads(dump_p.read_text(encoding="utf-8"))
+                self.assertEqual(dumped["log_to_tokens"], tokens)
+                self.assertEqual(dumped["identity"]["checkpoint_sha256"], utils.file_sha256(ckpt))
+                mock_dl.assert_not_called()
+
+                # 2. Staged --only-logs --skip-finalize calls evaluate_ready_logs(build_cache=False, cleanup_staged=False)
+                mod.main([
+                    "--checkpoint", str(ckpt),
+                    "--eval-root", str(eval_root),
+                    "--candidate-counts", "1024",
+                    "--external-blobs-dir", str(ext_blobs),
+                    "--external-metric-cache-dir", str(ext_cache),
+                    "--only-logs", "logA",
+                    "--skip-finalize",
+                ])
+                mock_dl.assert_not_called()
+                mock_eval.assert_called_once()
+                _, eval_kwargs = mock_eval.call_args
+                self.assertFalse(eval_kwargs["build_cache"])
+                self.assertFalse(eval_kwargs["cleanup_staged"])
+                # External staged blobs and metric cache must remain untouched!
+                self.assertTrue((ext_blobs / "logA" / "CAM_F0" / "0.jpg").is_file())
+                self.assertTrue(ext_cache.is_dir())
+                # Manifest must still be bound to FULL tokens (logA + logB), not just logA!
+                bound = json.loads((eval_root / "evaluation_manifest.json").read_text(encoding="utf-8"))
+                self.assertEqual(bound["navtest_manifest_sha256"], dumped["identity"]["navtest_manifest_sha256"])
+
+                # 3. --finalize-only runs without loading GPU model and calls aggregate_progress(write_final=True)
+                with patch.object(mod, "load_rfworld_agent_gpu") as mock_load_gpu, \
+                        patch.object(mod, "is_log_completed", return_value=True), \
+                        patch.object(mod, "aggregate_progress", return_value={"ok": True}) as mock_agg:
+                    mod.main([
+                        "--checkpoint", str(ckpt),
+                        "--eval-root", str(eval_root),
+                        "--candidate-counts", "1024",
                         "--finalize-only",
-                        "--skip-finalize",
-                    ]
-                )
-
-            # Verify staged mode does NOT call download, build_batch_metric_cache, or delete external staged dirs,
-            # and --check-only --dump-manifest writes expected identity + log manifest!
-            with tempfile.TemporaryDirectory() as td:
-                td_p = Path(td)
-                ckpt = td_p / "m.ckpt"
-                ckpt.write_bytes(b"weights")
-                anchor = td_p / "anchors.npy"
-                anchor.write_bytes(b"anchors")
-                eval_root = td_p / "eval_out"
-                ext_blobs = td_p / "ext_blobs"
-                ext_cache = td_p / "ext_cache"
-                (ext_blobs / "logA" / "CAM_F0").mkdir(parents=True)
-                (ext_blobs / "logA" / "CAM_F0" / "0.jpg").write_bytes(b"img")
-                ext_cache.mkdir(parents=True)
-                dump_p = td_p / "dump.json"
-
-                tokens = {"logA": ["t0"], "logB": ["t1"]}
-                req_files = {"logA": {"logA/CAM_F0/0.jpg"}, "logB": {"logB/CAM_F0/0.jpg"}}
-                anchor_sha = utils.file_sha256(anchor)
-
-                with patch.object(mod, "log"), \
-                        patch.object(mod, "verify_unpatched_repo_and_imports", return_value="tree-sha"), \
-                        patch.object(mod, "ANCHOR_PATH", anchor), \
-                        patch.object(mod, "EXPECTED_ANCHOR_SHA256", anchor_sha), \
-                        patch.object(mod, "SCORING_CONFIG", anchor), \
-                        patch.object(mod, "run_safety_guard", return_value={}), \
-                        patch.object(mod, "build_navtest_manifest", return_value=(None, tokens, req_files)), \
-                        patch.object(mod, "load_rfworld_agent_gpu", return_value=MagicMock()), \
-                        patch.object(mod, "is_log_completed", return_value=False), \
-                        patch.object(mod, "stream_shard_with_fallback") as mock_dl, \
-                        patch.object(mod, "evaluate_ready_logs") as mock_eval, \
-                        patch.object(mod, "aggregate_progress", return_value={
-                            "completed_logs": 1, "completed_tokens": 1, "metrics_pct": {"1024": {}}
-                        }):
-                    # 1. --check-only --dump-manifest
-                    mod.main([
-                        "--checkpoint", str(ckpt),
-                        "--eval-root", str(eval_root),
-                        "--candidate-counts", "1024",
-                        "--check-only",
-                        "--dump-manifest", str(dump_p),
                     ])
-                    self.assertTrue(dump_p.is_file())
-                    dumped = json.loads(dump_p.read_text(encoding="utf-8"))
-                    self.assertEqual(dumped["log_to_tokens"], tokens)
-                    self.assertEqual(dumped["identity"]["checkpoint_sha256"], utils.file_sha256(ckpt))
-                    mock_dl.assert_not_called()
-
-                    # 2. Staged --only-logs --skip-finalize calls evaluate_ready_logs(build_cache=False, cleanup_staged=False)
-                    mod.main([
-                        "--checkpoint", str(ckpt),
-                        "--eval-root", str(eval_root),
-                        "--candidate-counts", "1024",
-                        "--external-blobs-dir", str(ext_blobs),
-                        "--external-metric-cache-dir", str(ext_cache),
-                        "--only-logs", "logA",
-                        "--skip-finalize",
-                    ])
-                    mock_dl.assert_not_called()
-                    mock_eval.assert_called_once()
-                    _, eval_kwargs = mock_eval.call_args
-                    self.assertFalse(eval_kwargs["build_cache"])
-                    self.assertFalse(eval_kwargs["cleanup_staged"])
-                    # External staged blobs and metric cache must remain untouched!
-                    self.assertTrue((ext_blobs / "logA" / "CAM_F0" / "0.jpg").is_file())
-                    self.assertTrue(ext_cache.is_dir())
-                    # Manifest must still be bound to FULL tokens (logA + logB), not just logA!
-                    bound = json.loads((eval_root / "evaluation_manifest.json").read_text(encoding="utf-8"))
-                    self.assertEqual(bound["navtest_manifest_sha256"], dumped["identity"]["navtest_manifest_sha256"])
-
-                    # 3. --finalize-only runs without loading GPU model and calls aggregate_progress(write_final=True)
-                    with patch.object(mod, "load_rfworld_agent_gpu") as mock_load_gpu, \
-                            patch.object(mod, "is_log_completed", return_value=True), \
-                            patch.object(mod, "aggregate_progress", return_value={"ok": True}) as mock_agg:
-                        mod.main([
-                            "--checkpoint", str(ckpt),
-                            "--eval-root", str(eval_root),
-                            "--candidate-counts", "1024",
-                            "--finalize-only",
-                        ])
-                        mock_load_gpu.assert_not_called()
-                        mock_agg.assert_called_once()
-                        self.assertTrue(mock_agg.call_args.kwargs["write_final"])
+                    mock_load_gpu.assert_not_called()
+                    mock_agg.assert_called_once()
+                    self.assertTrue(mock_agg.call_args.kwargs["write_final"])
 
     def test_rfworld_untouched_and_py_compile_all(self):
         tree_sha, count = utils.compute_rfworld_tree_sha256(RFWORLD_DIR)
