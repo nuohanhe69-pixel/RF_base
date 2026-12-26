@@ -50,6 +50,9 @@ class TestFFRun(unittest.TestCase):
     def test_run_isolation_and_dispatch(self):
         with self.assertRaises(ValueError):
             train.parse_args(["--output-dir", str(train.base.DEFAULT_OUTPUT_DIR), "--smoke-test"])
+        with tempfile.TemporaryDirectory() as work, patch.dict(os.environ, {"RFW_ROOT": work}):
+            with self.assertRaisesRegex(ValueError, "navtest_cache"):
+                train.parse_args(["--output-dir", str(Path(work) / "navtest_cache" / "ff"), "--smoke-test"])
         with tempfile.TemporaryDirectory() as tmp, patch.object(train.base, "run_training") as run:
             train.main(["--output-dir", tmp, "--smoke-test"])
             cfg = run.call_args.kwargs

@@ -64,7 +64,8 @@ def parse_args(argv=None):
         parser.error("Specify either --smoke-test or --ff-root")
     root = Path(os.environ.get("RFW_ROOT", "/home/hnh/rfworld_work"))
     protected = compute_forbidden_write_roots(root, base.DEFAULT_DATA_ROOT, args.rfworld_repo, base.PROJECT_ROOT)
-    protected += (root / "scripts", base.DEFAULT_ORIG_RUN_DIR, args.core_root, args.reward_db)
+    protected += (root / "scripts", root / "navtest_cache", base.DEFAULT_ORIG_RUN_DIR,
+                  args.core_root, args.reward_db)
     if args.ff_root:
         args.ff_root = args.ff_root.expanduser().resolve()
         args.core_root = args.core_root.expanduser().resolve()
