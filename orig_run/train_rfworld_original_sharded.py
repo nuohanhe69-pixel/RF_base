@@ -326,10 +326,13 @@ class SyntheticOriginalRFWorldDataset(Dataset):
         return None
 
 
-def check_validation_losses(losses: Dict[str, Any], epoch: int, batch: Union[int, str]) -> None:
+def check_validation_losses(
+    losses: Dict[str, Any], epoch: int, batch: Union[int, str],
+    active_loss_keys: Tuple[str, ...] = ACTIVE_LOSS_KEYS,
+) -> None:
     """Check the seven active losses before logging can filter out a failed value."""
     bad = []
-    for key in ACTIVE_LOSS_KEYS:
+    for key in active_loss_keys:
         value = losses.get(key)
         if value is None:
             bad.append(f"{key}=MISSING")
@@ -355,6 +358,10 @@ class OriginalRFWorldLightningModule(AgentLightningModule):
     3. on_train_epoch_start: double-asserts training=True and is_eval=False on both
        RFWorldAgent and RFWorldModel before every training epoch (including post-val & resume).
     """
+
+    def __init__(self, agent, active_loss_keys=ACTIVE_LOSS_KEYS):
+        super().__init__(agent)
+        self.active_loss_keys = active_loss_keys
 
     def on_validation_model_train(self) -> None:
         self.train(True)
@@ -396,7 +403,7 @@ class OriginalRFWorldLightningModule(AgentLightningModule):
         loss_dict = self.agent.compute_loss(features, targets, prediction)
         if isinstance(loss_dict, torch.Tensor):
             loss_dict = {"traj_loss": loss_dict}
-        check_validation_losses(loss_dict, self.current_epoch, batch_idx)
+        check_validation_losses(loss_dict, self.current_epoch, batch_idx, self.active_loss_keys)
 
         total_loss = 0.0
         for loss_key, loss_value in loss_dict.items():
@@ -607,8 +614,9 @@ class OneShotStepWeightsSnapshotCallback(pl.Callback):
 class MetricsAndGuardCallback(pl.Callback):
     """Logs per-epoch JSONL metrics, checks active finite losses, VRAM, throughput, and host RAM."""
 
-    def __init__(self, metrics_jsonl: Path, batch_size: int) -> None:
+    def __init__(self, metrics_jsonl: Path, batch_size: int, active_loss_keys=ACTIVE_LOSS_KEYS) -> None:
         super().__init__()
+        self.active_loss_keys = active_loss_keys
         self.metrics_jsonl = metrics_jsonl
         self.batch_size = int(batch_size)
         self._epoch_t0: float = 0.0
@@ -648,7 +656,7 @@ class MetricsAndGuardCallback(pl.Callback):
         # Verify all 7 active loss terms exist and are finite on every training step.
         cb_metrics = trainer.callback_metrics
         missing_or_bad: List[str] = []
-        for k in ACTIVE_LOSS_KEYS:
+        for k in self.active_loss_keys:
             v = cb_metrics.get(f"train/{k}_step", cb_metrics.get(f"train/{k}"))
             if v is None:
                 missing_or_bad.append(f"{k}=MISSING")
@@ -724,9 +732,10 @@ class MetricsAndGuardCallback(pl.Callback):
             return
         raw = trainer.callback_metrics
         check_validation_losses(
-            {k: raw.get(f"val/{k}_epoch") for k in ACTIVE_LOSS_KEYS},
+            {k: raw.get(f"val/{k}_epoch") for k in self.active_loss_keys},
             trainer.current_epoch,
             "epoch_end",
+            self.active_loss_keys,
         )
         metrics = self._extract_metrics(trainer)
         val_epoch = {k: round(v, 5) for k, v in metrics.items() if k.startswith("val/") and k.endswith("_epoch")}
@@ -958,15 +967,16 @@ def verify_snapshot_reload_with_unpatched_agent(
     snapshot_path: Path,
     resnet34_path: Path,
     anchor_path: Path,
+    agent_factory=RFWorldAgent,
 ) -> Dict[str, Any]:
-    """Verify a weights-only snapshot reloads cleanly through unpatched RFWorldAgent.initialize()."""
+    """Reload using the training factory and the unpatched RFWorldAgent.initialize()."""
     if not snapshot_path.is_file():
         raise FileNotFoundError(f"Snapshot checkpoint not found for reload check: {snapshot_path}")
 
     cfg = RFWorldConfig(sim_reward_dict_path=None)
     cfg.resnet34_path = str(resnet34_path.resolve())
     cfg.cluster_file_path = str(anchor_path.resolve())
-    reloaded = RFWorldAgent(
+    reloaded = agent_factory(
         config=cfg,
         trajectory_sampling=cfg.trajectory_sampling,
         lr=1e-4,
@@ -1100,7 +1110,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
-    args = build_parser().parse_args(argv)
+    return run_training(build_parser().parse_args(argv))
+
+
+def run_training(
+    args: argparse.Namespace,
+    *,
+    agent_factory=RFWorldAgent,
+    dataset_factory=OriginalShardedRFWorldDataset,
+    synthetic_factory=SyntheticOriginalRFWorldDataset,
+    active_loss_keys=ACTIVE_LOSS_KEYS,
+    experiment=None,
+    extra_callbacks=(),
+) -> int:
+    """Share startup, optimizer, validation and checkpoint policy with external adapters."""
 
     if args.accelerator == "cpu" and not args.smoke_test:
         raise ValueError("--accelerator cpu is ONLY permitted together with --smoke-test")
@@ -1131,7 +1154,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     cfg.cluster_file_path = str(args.anchor_path.expanduser().resolve())
     assert_original_config_fidelity(cfg)
 
-    agent = RFWorldAgent(
+    agent = agent_factory(
         config=cfg,
         trajectory_sampling=cfg.trajectory_sampling,
         lr=1e-4,
@@ -1139,13 +1162,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         slice_indices=[0, 1, 2, 3],
         resume_from_checkpoint=False,
     )
-    lightning_module = OriginalRFWorldLightningModule(agent=agent)
+    lightning_module = OriginalRFWorldLightningModule(agent=agent, active_loss_keys=active_loss_keys)
 
     # 4. Resolve epoch / cadence / snapshot settings & build datasets
     if args.smoke_test:
         anchors = np.load(args.anchor_path)
-        train_data: Dataset = SyntheticOriginalRFWorldDataset(32, anchors, seed_offset=1000)
-        val_data: Dataset = SyntheticOriginalRFWorldDataset(16, anchors, seed_offset=2000)
+        train_data: Dataset = synthetic_factory(32, anchors, seed_offset=1000)
+        val_data: Dataset = synthetic_factory(16, anchors, seed_offset=2000)
         num_workers = 0
         max_epochs = int(args.max_epochs) if args.max_epochs is not None else 2
         check_val_every = int(args.check_val_every_n_epoch) if args.check_val_every_n_epoch is not None else 1
@@ -1154,7 +1177,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         snapshot_step = int(args.snapshot_step) if args.snapshot_step is not None else 3
     else:
-        train_data = OriginalShardedRFWorldDataset(
+        train_data = dataset_factory(
             core_root=args.core_root,
             reward_db=args.reward_db,
             mode="train",
@@ -1162,7 +1185,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             expected_anchor_sha256=EXPECTED_ANCHOR_SHA256,
             verify_tokens=True,
         )
-        val_data = OriginalShardedRFWorldDataset(
+        val_data = dataset_factory(
             core_root=args.core_root,
             reward_db=args.reward_db,
             mode="val",
@@ -1225,6 +1248,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     # 5. Reject an invalid resume before overwriting the previous configuration.
     snapshot_cb = OneShotStepWeightsSnapshotCallback(ckpt_dir=ckpt_dir, target_step=snapshot_step)
     if resume_path is not None:
+        if experiment is not None:
+            previous = json.loads((output_dir / "resolved_config.json").read_text(encoding="utf-8"))
+            if previous.get("experiment") != experiment:
+                raise RuntimeError("Resume experiment, supervision settings or input data differ")
         snapshot_cb.prepare_resume(resume_path, lightning_module)
         LOGGER.info("Resuming run %s from %s", snapshot_cb.run_id, resume_path)
     ckpt_dir.mkdir(parents=True, exist_ok=True)
@@ -1266,12 +1293,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "pl_version": str(pl.__version__),
         "gpu_name": torch.cuda.get_device_name(0) if (args.accelerator == "gpu" and torch.cuda.is_available()) else None,
     }
+    if experiment is not None:
+        resolved["experiment"] = experiment
     pack_io.atomic_write_json(output_dir / "resolved_config.json", resolved)
 
     # 7. Bounded checkpoints (~3.4 GiB total for 50 epochs) + one-shot step snapshot + JSONL audit callback
     last_ckpt_cb = rolling_checkpoint(ckpt_dir)
     weights_ckpt_cb = weights_epoch_checkpoint(ckpt_dir, weights_every)
-    metrics_cb = MetricsAndGuardCallback(output_dir / "metrics.jsonl", batch_size=args.batch_size)
+    metrics_cb = MetricsAndGuardCallback(output_dir / "metrics.jsonl", args.batch_size, active_loss_keys)
 
     trainer = pl.Trainer(
         default_root_dir=str(output_dir),
@@ -1286,7 +1315,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         limit_train_batches=limit_train_batches,
         limit_val_batches=limit_val_batches,
         num_sanity_val_steps=0,
-        callbacks=[last_ckpt_cb, weights_ckpt_cb, snapshot_cb, metrics_cb],
+        callbacks=[last_ckpt_cb, weights_ckpt_cb, snapshot_cb, metrics_cb, *extra_callbacks],
     )
 
     t0 = time.perf_counter()
@@ -1309,6 +1338,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             snapshot_path=snapshot_cb.snapshot_path,
             resnet34_path=args.resnet34_path,
             anchor_path=args.anchor_path,
+            agent_factory=agent_factory,
         )
         LOGGER.info("Snapshot reload verification PASS: %s", json.dumps(reload_info, ensure_ascii=False))
 
