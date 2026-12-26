@@ -33,10 +33,13 @@ class TestFFData(unittest.TestCase):
         for i, tok in enumerate("abc"):
             with io.PackWriter(self.ff / f"ff/shard_{i}.pack") as w:
                 w.add(tok, record(1 if tok == "b" else -1))
+        io.atomic_write_json(self.core / "manifest.json", self.seal())
+
+    def seal(self):
         meta = io.generate_manifest(self.ff, "pilot", "ff_sparse_v1", "anchors")
         meta["package_type"] = "ff"
         io.atomic_write_json(self.ff / "manifest.json", meta)
-        io.atomic_write_json(self.core / "manifest.json", meta)
+        return meta
 
     def test_read_bits_and_reject_corruption(self):
         state, readable = read_ff(record(-1))
@@ -60,6 +63,17 @@ class TestFFData(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "ordered split"):
             open_ff_package(self.ff, self.core, "anchors")
 
+    def test_missing_or_duplicate_token_in_an_otherwise_sealed_package(self):
+        for token in ("missing", "duplicate"):
+            path = self.ff / "ff/shard_2.pack"
+            for file in path.parent.glob("shard_2.*"):
+                file.unlink()
+            with io.PackWriter(path) as w:
+                w.add("b" if token == "duplicate" else "new-token", record(1))
+            self.seal()
+            with self.assertRaises((ValueError, KeyError)):
+                open_ff_package(self.ff, self.core, "anchors")
+
     def test_token_join_and_features_only_inference(self):
         with io.PackWriter(self.core / "features/f.pack", "features") as features, \
                 io.PackWriter(self.core / "targets/trajectories_0.pack", "trajectories") as traj, \
@@ -81,6 +95,13 @@ class TestFFData(unittest.TestCase):
         self.assertEqual(targets["agent_states"].shape, (2, 30, 5))
         self.assertEqual(targets["sim_reward"].shape, (2, 1, 5, 1024))
         self.assertNotIn("bev_semantic_map", targets)
+        if sys.platform == "linux":
+            # Exercise a real SQLite lookup and separate pack FDs in each WSL worker.
+            batches = torch.utils.data.DataLoader(data, batch_size=1, sampler=[0, 1, 0, 1], num_workers=4)
+            for i, (x, y) in enumerate(batches):
+                for actual, expected in ((x, inputs), (y, targets)):
+                    for key, value in expected.items():
+                        self.assertTrue(torch.equal(actual[key][0], value[i % 2]))
         with ShardedRFWorldDataset(self.core, mode="infer") as infer:
             self.assertEqual(infer.opened_domains, ("features",))
             self.assertEqual(set(inputs), set(infer[0]))
