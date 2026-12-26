@@ -76,6 +76,65 @@ bash orig_run/run_train_orig.sh --output-dir /home/hnh/rfworld_work/orig_run/exp
 - Validation fails immediately on missing or non-finite active losses. Both snapshot reload and evaluation check the complete target model key set, shapes and values. The upstream agent keeps its independently verified external anchor vocabulary.
 - Use **separate evaluation directories** for the released weights, step 146,300 and step 266,000. Each full evaluation can resume in its own directory if `evaluation_manifest.json` matches the checkpoint, anchors, candidate counts, source tree, scoring YAML and navtest split. Old unbound results are refused. Run each `--max-logs` preflight in a fresh directory. Invalid or non-finite per-token scores cannot enter the final means.
 
+## Permanent Local `navtest` Cache (`--persist-cache-dir` & `--use-cache-dir`)
+
+`orig_run/eval_navtest_multi.py` supports crash-safe, cryptographically verifiable permanent local caching of the ~31 GiB filtered sensor blobs (`cam_f0`/`cam_l0`/`cam_r0` current frame + 4-frame LiDAR) and ~3–5 GiB `metric_cache` for all 136 logs / 12,146 `navtest` scenes at `/home/hnh/rfworld_work/navtest_cache/`.
+
+### Permanent Cache Layout
+
+| Path | Contents |
+|---|---|
+| `/home/hnh/rfworld_work/navtest_cache/blobs/<log_name>/...` | Verified filtered sensor files (`st_size > 0`) atomically promoted from ephemeral `--stage-dir` |
+| `/home/hnh/rfworld_work/navtest_cache/metric_cache/<log_name>/unknown/<token>/metric_cache.pkl` | Verified XZ+pickle `MetricCache` files promoted from isolated `<stage_dir>/metric_cache_batch` |
+| `/home/hnh/rfworld_work/navtest_cache/metric_cache/metadata/metric_cache_metadata_node_0.csv` | Atomically updated `MetricCacheLoader` index matching unpatched `RFWorld/navsim/common/dataloader.py` |
+| `/home/hnh/rfworld_work/navtest_cache/cache_manifest.json` | Atomically sealed verification manifest (`schema: 1`, `complete: true`, `navtest_manifest_sha256`, `scoring_config_sha256`, 136 logs / 12,146 tokens, per-log byte & file counts) |
+
+Safety invariants:
+- `run_metric_caching.py` NEVER runs directly inside `--persist-cache-dir`; each shard builds in isolated `<stage_dir>/metric_cache_batch`, verifies every blob (`st_size > 0`) and every `metric_cache.pkl` (XZ magic/footer + pickle header), atomically promotes to `--persist-cache-dir`, cleans ephemeral stage files (0 double-storage), and then runs target `eval_navtest_orig.py` subprocesses directly against `<cache_dir>/blobs` and `<cache_dir>/metric_cache`.
+- Enabling `--persist-cache-dir` raises the default Windows `E:` (`/mnt/e`) safety guard floor from `15 GiB` to **`25 GiB`** (configurable via `--min-e-free-gib`, checked before every shard).
+
+### 1. Build Permanent Cache During Multi-Checkpoint Evaluation (One-Time 32-Shard Stream)
+
+```bash
+/home/hnh/rfworld_work/conda_env/bin/python -u orig_run/eval_navtest_multi.py \
+  --target ep49::/home/hnh/rfworld_work/orig_run/exp/rfworld_orig_seed1/checkpoints/weights-epoch=49-step=266000.ckpt::/home/hnh/rfworld_work/eval_ep49 \
+  --target step146300::/home/hnh/rfworld_work/orig_run/exp/rfworld_orig_seed1/checkpoints/weights-snapshot-step=146300.ckpt::/home/hnh/rfworld_work/eval_step146300 \
+  --stage-dir /home/hnh/rfworld_work/stage_navtest_multi \
+  --persist-cache-dir /home/hnh/rfworld_work/navtest_cache \
+  --candidate-counts 1024,512,256
+```
+
+If interrupted mid-run, simply re-run the exact same command: already-cached logs are evaluated straight out of `/home/hnh/rfworld_work/navtest_cache/` with zero downloads and zero `run_metric_caching.py` rebuilds (and logs that already have cached blobs only rebuild missing `metric_cache`).
+
+### 2. Standalone Zero-GPU Cache Audit (`--verify-cache-only`)
+
+Audit all 136 logs / 12,146 tokens without a GPU or `--target` (prints a crisp JSON report; exits `0` on `PASS`, `1` on `FAIL`):
+
+```bash
+# Audit and seal cache_manifest.json if 136/136 logs pass:
+/home/hnh/rfworld_work/conda_env/bin/python -u orig_run/eval_navtest_multi.py \
+  --verify-cache-only \
+  --persist-cache-dir /home/hnh/rfworld_work/navtest_cache
+
+# Strictly read-only audit (0 writes to cache_dir):
+/home/hnh/rfworld_work/conda_env/bin/python -u orig_run/eval_navtest_multi.py \
+  --verify-cache-only \
+  --use-cache-dir /home/hnh/rfworld_work/navtest_cache
+```
+
+### 3. Fast ~30–40 Min Strictly Offline Evaluation for Future Experiments (V1-B, V1-C, V1-A & Ablations)
+
+Pass `--use-cache-dir` for strictly READ-ONLY offline evaluation (zero network downloads, zero `run_metric_caching.py` calls, zero writes to `/home/hnh/rfworld_work/navtest_cache/`):
+
+```bash
+/home/hnh/rfworld_work/conda_env/bin/python -u orig_run/eval_navtest_multi.py \
+  --target v1b::/path/to/v1b_checkpoint.ckpt::/home/hnh/rfworld_work/eval_v1b \
+  --target v1c::/path/to/v1c_checkpoint.ckpt::/home/hnh/rfworld_work/eval_v1c \
+  --stage-dir /home/hnh/rfworld_work/stage_offline_eval \
+  --use-cache-dir /home/hnh/rfworld_work/navtest_cache \
+  --candidate-counts 1024,512,256
+```
+
 ## Colab A100 Warm-Standby Turnkey Runbook
 
 Additive scripts under `orig_run/` (`colab_adopt_session.py`, `colab_bootstrap_and_stage.sh`, `run_train_colab.sh`, `colab_sync_checkpoints.sh`) reproduce the exact same unpatched RFWorld (`e7435529`, 50 epochs, `seed=1`, `bs=16`, `16-mixed`, 5.0 m EP rewards, rolling `last.ckpt` + 5-ep weights + step 146,300 snapshot) on a Colab A100 (`sm_80`) while keeping `RFWorld/` and Server A scripts untouched.

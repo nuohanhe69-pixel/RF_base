@@ -57,6 +57,7 @@ if __package__:
         atomic_write_json,
         atomic_write_text,
         compute_forbidden_write_roots,
+        compute_navtest_manifest_sha256,
         compute_rfworld_tree_sha256,
         configure_geo_env,
         is_log_ready_on_disk,
@@ -90,6 +91,7 @@ else:
         atomic_write_json,
         atomic_write_text,
         compute_forbidden_write_roots,
+        compute_navtest_manifest_sha256,
         compute_rfworld_tree_sha256,
         configure_geo_env,
         is_log_ready_on_disk,
@@ -394,9 +396,6 @@ def evaluation_identity(
     anchor_sha = file_sha256(ANCHOR_PATH)
     if anchor_sha != EXPECTED_ANCHOR_SHA256:
         raise RuntimeError(f"Unexpected anchor vocabulary: {ANCHOR_PATH}")
-    manifest = json.dumps(
-        {name: sorted(tokens) for name, tokens in log_to_tokens.items()}, sort_keys=True, separators=(",", ":")
-    ).encode()
     return {
         "schema": 1,
         "checkpoint_sha256": file_sha256(checkpoint_path),
@@ -404,7 +403,7 @@ def evaluation_identity(
         "candidate_counts": list(candidate_counts),
         "rfworld_tree_sha256": tree_sha,
         "scoring_config_sha256": file_sha256(SCORING_CONFIG),
-        "navtest_manifest_sha256": hashlib.sha256(manifest).hexdigest(),
+        "navtest_manifest_sha256": compute_navtest_manifest_sha256(log_to_tokens),
         "max_logs": max_logs,
     }
 
@@ -878,11 +877,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--rfworld-repo", type=Path, default=DEFAULT_REPO_ROOT, help="Path to unpatched RFWorld e7435529")
     parser.add_argument("--data-root", type=Path, default=DEFAULT_DATA_ROOT, help="Dataset root containing navsim_logs/test, maps, checkpoints, planning")
     parser.add_argument("--safety-script", type=Path, default=DEFAULT_SAFETY_SCRIPT, help="Host safety guard script")
-    parser.add_argument("--checkpoint", type=Path, required=True, help="Path to trained Lightning .ckpt")
+    parser.add_argument("--checkpoint", type=Path, default=None, help="Path to trained Lightning .ckpt")
     parser.add_argument(
         "--eval-root",
         type=Path,
-        required=True,
+        default=None,
         help="Output directory (must NOT be inside protected legacy exp/dataset/RFWorld directories)",
     )
     parser.add_argument(
@@ -958,6 +957,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Write verified manifest + identity JSON after pre-flight checks (used by eval_navtest_multi.py)",
     )
     parser.add_argument(
+        "--dump-navtest-manifest",
+        type=Path,
+        default=None,
+        help="CPU-only: verify unpatched RFWorld tree and dump full navtest manifest JSON without checkpoint/GPU",
+    )
+    parser.add_argument(
         "--shard-idx",
         type=int,
         default=None,
@@ -978,6 +983,36 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         raise ValueError(f"Invalid shard range: {args.start_shard}..{args.end_shard} (must be within 0..31)")
 
     staged_mode = (args.external_blobs_dir is not None) or (args.external_metric_cache_dir is not None)
+    if args.dump_navtest_manifest is not None:
+        if args.check_only or args.finalize_only or staged_mode or args.only_logs is not None:
+            raise ValueError(
+                "--dump-navtest-manifest cannot be combined with --check-only, --finalize-only, "
+                "--external-*, or --only-logs"
+            )
+        dump_path = validate_output_dir(
+            args.dump_navtest_manifest, FORBIDDEN_WRITE_ROOTS, label="dump_navtest_manifest", reject_ancestors=True
+        )
+        tree_sha = verify_unpatched_repo_and_imports()
+        _, log_to_tokens, log_to_req_files = build_navtest_manifest()
+        navtest_manifest_sha = compute_navtest_manifest_sha256(log_to_tokens)
+        scoring_config_sha = file_sha256(SCORING_CONFIG)
+        payload = {
+            "schema": 1,
+            "rfworld_tree_sha256": tree_sha,
+            "navtest_manifest_sha256": navtest_manifest_sha,
+            "scoring_config_sha256": scoring_config_sha,
+            "total_logs": len(log_to_tokens),
+            "total_tokens": sum(len(v) for v in log_to_tokens.values()),
+            "log_to_tokens": {k: list(v) for k, v in sorted(log_to_tokens.items())},
+            "log_to_req_files": {k: sorted(v) for k, v in sorted(log_to_req_files.items())},
+        }
+        atomic_write_json(dump_path, payload)
+        log(f"[OK] Wrote CPU-only navtest manifest dump to {dump_path} ({len(log_to_tokens)} logs)")
+        return
+
+    if args.checkpoint is None or args.eval_root is None:
+        parser.error("--checkpoint and --eval-root are required unless --dump-navtest-manifest is specified")
+
     if (args.external_blobs_dir is None) != (args.external_metric_cache_dir is None):
         raise ValueError("Both --external-blobs-dir and --external-metric-cache-dir must be provided together")
     if args.finalize_only and (args.check_only or staged_mode or args.only_logs is not None or args.skip_finalize):
