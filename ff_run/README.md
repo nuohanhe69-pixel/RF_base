@@ -52,7 +52,7 @@ python tests/check_ff_pilot.py --core-root "$CORE" --reward-db "$DB" \
 python -m ff_run.audit --core-root "$CORE" --ff-root "$FF_ROOT" > "$OUT/coverage.json"
 ```
 
-Review train and validation coverage by horizon before fitting. The full run checks the original 85,109 / 18,179 split, anchors, 5 m rewards and the FF token set. Start the short run in a new directory, then resume it once. Keep these limits out of the 50-epoch experiment.
+Review train and validation coverage by horizon before fitting. `ff_run.audit` reports both full 128×256 and V1-B fixed 9×9 anchor-region coverage (pass `--anchor-path` if the pinned vocabulary is outside `$RFWORLD_DATA_ROOT/planning/`). `ff_run.train` runs the host safety guard at startup (`--safety-script`), and the full run checks the original 85,109 / 18,179 split, anchors, 5 m rewards and the FF token set. Start the short run in a new directory, then resume it once. Keep these limits out of the 50-epoch experiment.
 
 ```bash
 inputs=(--core-root "$CORE" --reward-db "$DB" --ff-root "$FF_ROOT" --seed 1 --batch-size 16

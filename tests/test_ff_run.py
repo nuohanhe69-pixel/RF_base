@@ -12,6 +12,8 @@ import numpy as np
 import pytorch_lightning as pl  # Keep shared Lightning class identities outside the mock context.
 import torch
 
+from ff_run.loss import masked_ff_bce
+
 _unused = ("navsim.agents.abstract_agent", "navsim.agents.RFWorld.RFWorld_agent",
            "navsim.agents.RFWorld.configs.default", "navsim.agents.RFWorld.RFWorld_loss",
            "navsim.common.dataclasses")
@@ -53,8 +55,10 @@ class TestFFRun(unittest.TestCase):
         with tempfile.TemporaryDirectory() as work, patch.dict(os.environ, {"RFW_ROOT": work}):
             with self.assertRaisesRegex(ValueError, "navtest_cache"):
                 train.parse_args(["--output-dir", str(Path(work) / "navtest_cache" / "ff"), "--smoke-test"])
-        with tempfile.TemporaryDirectory() as tmp, patch.object(train.base, "run_training") as run:
+        with tempfile.TemporaryDirectory() as tmp, patch.object(train.base, "run_training") as run, \
+                patch.object(train, "run_host_safety_guard", return_value={"c_free_gib": None}) as guard:
             train.main(["--output-dir", tmp, "--smoke-test"])
+            guard.assert_called_once_with(train.DEFAULT_SAFETY_SCRIPT.resolve())
             cfg = run.call_args.kwargs
             self.assertEqual(cfg["experiment"]["supervision"]["ff_mask_kernel_size"], 9)
             self.assertIs(cfg["agent_factory"], train.build_ff_agent)
@@ -70,3 +74,99 @@ class TestFFRun(unittest.TestCase):
             data = json.loads((Path(tmp) / "occupancy_by_horizon.jsonl").read_text())
             self.assertEqual(len(data["horizons"]), 8)
             self.assertEqual(data["global_step"], 3)
+
+    def test_host_safety_guard_blocks_training_and_env_override(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_script = Path(tmp) / "fail_guard.sh"
+            bad_script.write_text("#!/usr/bin/env bash\necho low disk >&2\nexit 2\n", encoding="utf-8")
+            bad_script.chmod(0o755)
+            out_dir = Path(tmp) / "run_out"
+            with patch.dict(os.environ, {"SAFETY_SCRIPT": str(bad_script)}):
+                parsed = train.parse_args(["--output-dir", str(out_dir), "--smoke-test"])
+                self.assertEqual(parsed.safety_script, bad_script.resolve())
+            with patch.object(train.base, "run_training") as run, \
+                    patch.object(train, "open_ff_package") as open_pkg:
+                with self.assertRaisesRegex(RuntimeError, "Safety guard triggered"):
+                    train.main(["--output-dir", str(out_dir), "--smoke-test",
+                                "--safety-script", str(bad_script)])
+                open_pkg.assert_not_called()
+                run.assert_not_called()
+
+    def test_ff_validation_sanity_checking_and_mkdir_guards(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            nested = Path(tmp) / "deep" / "run_dir"
+            cb = train.FFValidation(nested)
+            anchors = torch.zeros(1024, 8, 3)
+            anchors[..., 0] = 4.0
+
+            # Unit-level sanity_checking guard: skips init, clears stale metrics, creates no files.
+            module = SimpleNamespace(agent=SimpleNamespace(
+                RFWorld_model=SimpleNamespace(trajectory_anchors=anchors),
+                ff_config=train.FFConfig(),
+                ff_metrics="stale",
+            ))
+            sanity_trainer = SimpleNamespace(global_step=0, current_epoch=0, sanity_checking=True)
+            cb.on_validation_epoch_start(sanity_trainer, module)
+            self.assertIsNone(module.agent.ff_metrics)
+            module.agent.ff_metrics = "stale"
+            cb.on_validation_epoch_end(sanity_trainer, module)
+            self.assertIsNone(module.agent.ff_metrics)
+            self.assertFalse(nested.exists())
+
+            # Uninitialized non-sanity end raises loudly instead of silently dropping metrics.
+            with self.assertRaisesRegex(RuntimeError, "not initialized"):
+                cb.on_validation_epoch_end(
+                    SimpleNamespace(global_step=1, current_epoch=0, sanity_checking=False),
+                    module,
+                )
+
+            # Real Lightning Trainer with num_sanity_val_steps=2 and non-existent output dir.
+            class TinyFFModule(pl.LightningModule):
+                def __init__(self):
+                    super().__init__()
+                    self.layer = torch.nn.Linear(1, 1)
+                    self.agent = SimpleNamespace(
+                        RFWorld_model=SimpleNamespace(trajectory_anchors=anchors),
+                        ff_config=train.FFConfig(),
+                        ff_metrics=None,
+                    )
+                    self.val_calls = 0
+
+                def training_step(self, batch, batch_idx):
+                    return self.layer(batch).square().mean()
+
+                def validation_step(self, batch, batch_idx):
+                    self.val_calls += 1
+                    if self.agent.ff_metrics is not None:
+                        state = torch.zeros(1, 9, 128, 256, dtype=torch.int8)
+                        state[0, 1:, 16, 128] = 1
+                        logits = torch.full((1, 9, 128, 256), -5.0)
+                        cand = anchors[None]
+                        with torch.no_grad():
+                            out = masked_ff_bce(logits, state, cand)
+                            self.agent.ff_metrics.update(
+                                logits,
+                                {"ff_state": state, "ff_readable_mask": torch.ones(1, 9, dtype=torch.bool)},
+                                out,
+                            )
+                    return self.layer(batch).mean()
+
+                def configure_optimizers(self):
+                    return torch.optim.SGD(self.parameters(), lr=0.01)
+
+            loader = torch.utils.data.DataLoader(torch.ones(2, 1), batch_size=1)
+            lit = TinyFFModule()
+            trainer = pl.Trainer(
+                accelerator="cpu", devices=1, max_epochs=1, num_sanity_val_steps=2,
+                logger=False, enable_progress_bar=False, enable_model_summary=False,
+                enable_checkpointing=False, callbacks=[cb], default_root_dir=tmp,
+            )
+            trainer.fit(lit, loader, loader)
+            self.assertEqual(lit.val_calls, 4)  # 2 sanity + 2 real validation steps
+            lines = (nested / "occupancy_by_horizon.jsonl").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 1)
+            record = json.loads(lines[0])
+            self.assertEqual(record["epoch"], 0)
+            self.assertEqual(record["global_step"], 2)
+            self.assertEqual(record["horizons"][0]["samples"], 2)
+            self.assertEqual(record["horizons"][0]["fixed"]["occupied"], 2)

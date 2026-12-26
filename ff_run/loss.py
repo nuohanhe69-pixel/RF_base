@@ -30,10 +30,16 @@ def future_region(candidates: Tensor, kernel_size: int = 9) -> Tensor:
     if kernel_size < 1 or kernel_size % 2 == 0:
         raise ValueError("FF kernel must be positive and odd")
     xy = candidates.detach()[..., :2].float().transpose(1, 2)
+    # Reject NaN/Inf and out-of-range coordinates before float-to-int64 conversion.
+    in_bounds = (
+        torch.isfinite(xy).all(-1)
+        & (xy[..., 0] >= 0) & (xy[..., 0] < 32)
+        & (xy[..., 1] >= -32) & (xy[..., 1] < 32)
+    )
     # Apply the y offset *after* flooring, including for tiny negative coordinates.
-    row, col = torch.floor(xy * 4).long().unbind(-1)
+    row, col = torch.floor(xy.masked_fill(~in_bounds.unsqueeze(-1), 0.0) * 4).long().unbind(-1)
     col = col + 128
-    inside = (row >= 0) & (row < 128) & (col >= 0) & (col < 256)
+    inside = in_bounds & (row >= 0) & (row < 128) & (col >= 0) & (col < 256)
     # Discard the sentinel column. Repeated indices cast a single vote.
     flat = (row * 256 + col).masked_fill(~inside, 128 * 256)
     points = torch.zeros((*flat.shape[:2], 128 * 256 + 1), device=xy.device, dtype=torch.bool)

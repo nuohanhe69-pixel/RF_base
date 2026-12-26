@@ -11,13 +11,19 @@ import torch
 
 # Bootstrap the pinned navsim and kit paths before importing the adapter.
 from orig_run import train_rfworld_original_sharded as base
-from orig_run.navtest_stream_utils import compute_forbidden_write_roots, validate_output_dir
+from orig_run.navtest_stream_utils import (
+    compute_forbidden_write_roots,
+    run_host_safety_guard,
+    validate_output_dir,
+)
 from .agent import build_ff_agent
 from .data import FFShardedDataset, open_ff_package
 from .loss import FFConfig
 from .metrics import OccupancyMetrics
 
 ACTIVE_LOSS_KEYS = base.ACTIVE_LOSS_KEYS[:5] + ("ff_loss", "fut_ff_loss")
+LOGGER = logging.getLogger("ff_run.train")
+DEFAULT_SAFETY_SCRIPT = base.SCRIPT_DIR / "check_host_safety.sh"
 
 
 class SyntheticFFDataset(base.SyntheticOriginalRFWorldDataset):
@@ -37,9 +43,12 @@ class SyntheticFFDataset(base.SyntheticOriginalRFWorldDataset):
 
 class FFValidation(base.pl.Callback):
     def __init__(self, output_dir):
-        self.path = output_dir / "occupancy_by_horizon.jsonl"
+        self.path = Path(output_dir) / "occupancy_by_horizon.jsonl"
 
     def on_validation_epoch_start(self, trainer, pl_module):
+        if getattr(trainer, "sanity_checking", False):
+            pl_module.agent.ff_metrics = None
+            return
         agent = pl_module.agent
         agent.ff_metrics = OccupancyMetrics(agent.RFWorld_model.trajectory_anchors,
                                             agent.ff_config.ff_mask_kernel_size)
@@ -47,7 +56,13 @@ class FFValidation(base.pl.Callback):
     def on_validation_epoch_end(self, trainer, pl_module):
         metrics = pl_module.agent.ff_metrics
         pl_module.agent.ff_metrics = None
-        row = dict(epoch=trainer.current_epoch, global_step=trainer.global_step, horizons=metrics.report())
+        if getattr(trainer, "sanity_checking", False):
+            return
+        if metrics is None:
+            raise RuntimeError("FFValidation metrics were not initialized")
+        row = dict(epoch=int(trainer.current_epoch), global_step=int(trainer.global_step),
+                   horizons=metrics.report())
+        self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.path.open("a", encoding="utf-8") as out:
             out.write(json.dumps(row, allow_nan=False) + "\n")
 
@@ -57,6 +72,8 @@ def parse_args(argv=None):
     parser.description = __doc__
     parser.set_defaults(output_dir=None)
     parser.add_argument("--ff-root", type=Path, help="ff_sparse_v1 package containing manifest.json and ff/")
+    safety_default = Path(os.environ.get("SAFETY_SCRIPT") or DEFAULT_SAFETY_SCRIPT)
+    parser.add_argument("--safety-script", type=Path, default=safety_default, help="Host safety guard script")
     args = parser.parse_args(argv)
     if not args.output_dir:
         parser.error("--output-dir is required for FF")
@@ -71,12 +88,15 @@ def parse_args(argv=None):
         args.core_root = args.core_root.expanduser().resolve()
         protected += (args.ff_root,)
     args.output_dir = validate_output_dir(args.output_dir, protected, label="output_dir", reject_ancestors=True)
+    args.safety_script = args.safety_script.expanduser().resolve()
     return args
 
 
 def main(argv=None):
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
     args = parse_args(argv)
+    safety = run_host_safety_guard(args.safety_script)
+    LOGGER.info("Host safety guard PASS: %s", safety)
     experiment = dict(name="ff_v1b", seed=args.seed, batch_size=args.batch_size, smoke_test=args.smoke_test,
                       supervision=asdict(FFConfig()), projection=[1, 64, 1, 1], model_use_map_loss=True,
                       task_use_map_loss=False, state={"free": -1, "unknown": 0, "occupied": 1},
