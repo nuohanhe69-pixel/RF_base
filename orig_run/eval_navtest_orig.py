@@ -544,7 +544,7 @@ def _score_token_task(
     return score_token_task(task)
 
 
-def load_rfworld_agent_gpu(checkpoint_path: Path) -> RFWorldAgent:
+def load_rfworld_agent_gpu(checkpoint_path: Path, agent_factory=None) -> RFWorldAgent:
     if not checkpoint_path.is_file():
         raise FileNotFoundError(f"Checkpoint not found: {checkpoint_path}")
 
@@ -555,7 +555,8 @@ def load_rfworld_agent_gpu(checkpoint_path: Path) -> RFWorldAgent:
     cfg.resnet34_path = str(DATA_ROOT / "checkpoints" / "resnet34.pth")
     cfg.cluster_file_path = str(ANCHOR_PATH)
 
-    agent = RFWorldAgent(
+    factory = RFWorldAgent if agent_factory is None else agent_factory
+    agent = factory(
         config=cfg,
         trajectory_sampling=TrajectorySampling(time_horizon=4, interval_length=0.5),
         lr=1e-4,
@@ -971,8 +972,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: Optional[Sequence[str]] = None) -> None:
+def main(argv: Optional[Sequence[str]] = None, *, agent_factory=None, model_identity=None) -> None:
     parser = build_arg_parser()
+    if (agent_factory is None) != (model_identity is None):
+        raise ValueError("Custom evaluators must bind a model identity and factory together")
     args = parser.parse_args(argv)
 
     if args.max_logs is not None and args.max_logs < 1:
@@ -1077,6 +1080,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
 
     only_logs = _parse_only_logs(args.only_logs, target_logs)
     identity = evaluation_identity(checkpoint_path, log_to_tokens, candidate_counts, tree_sha, args.max_logs)
+    if model_identity is not None:
+        identity["model"] = model_identity
     log(f"checkpoint_sha256   = {identity['checkpoint_sha256']}")
 
     if args.finalize_only:
@@ -1219,10 +1224,10 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             )
             return
 
-    agent = load_rfworld_agent_gpu(checkpoint_path)
+    agent = load_rfworld_agent_gpu(checkpoint_path, agent_factory)
     if file_sha256(checkpoint_path) != identity["checkpoint_sha256"]:
         raise RuntimeError("Checkpoint changed during loading. Evaluate an immutable snapshot.")
-    log("Loaded unpatched RFWorldAgent on cuda:0 (IEEE-FP32, allow_tf32=False, sensor_cfg=cur_cam+4lidar)")
+    log(f"Loaded {type(agent).__name__} on cuda:0 (IEEE-FP32, allow_tf32=False, sensor_cfg=cur_cam+4lidar)")
 
     if dump_manifest_path is not None:
         manifest_payload = {
