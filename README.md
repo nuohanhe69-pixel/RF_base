@@ -2,12 +2,15 @@
 
 Reproducible single-GPU training and streaming `navtest` evaluation harness for **unpatched original RFWorld** (`Rupertail/RFWorld@e7435529742d6090676bc901363bdbc3207da9f2`), reading sealed zero-pickle `.pack` shards and the 5.0 m EP (`yaml_ep5`) SQLite reward database directly.
 
+For FF V1-B training, label validation and read-only cached evaluation, see the [FF runbook](ff_run/README.md).
+
 ## Repository Layout
 
 | Path | Role | Mutability during original reproduction |
 |---|---|---|
 | `RFWorld/` | Exact verbatim upstream `Rupertail/RFWorld` (`e7435529742d6090676bc901363bdbc3207da9f2`, 147 files) | **Read-only** (tagged `upstream-e7435529`) |
 | `kit/` | Zero-pickle shard & SQLite readers (`pack_io.py`, `sharded_dataset.py`) | Harness code |
+| `ff_run/` | V1-B freespace adapters, training and evaluation | Optional experiment |
 | `orig_run/` | Standalone training entrypoint, streaming `navtest` evaluator, Drive pull/verify script, and host safety guard | Harness code |
 
 Datasets (`.pack`, `.sqlite`, maps), checkpoints (`.ckpt`, `.pth`, `.npy`), training logs (`exp/`), and credentials (`rclone.conf`, `.env`) are strictly excluded via `.gitignore`.
@@ -122,14 +125,13 @@ Audit all 136 logs / 12,146 tokens without a GPU or `--target` (prints a crisp J
   --use-cache-dir /home/hnh/rfworld_work/navtest_cache
 ```
 
-### 3. Fast ~30–40 Min Strictly Offline Evaluation for Future Experiments (V1-B, V1-C, V1-A & Ablations)
+### 3. Offline evaluation with the original agent
 
 Pass `--use-cache-dir` for strictly READ-ONLY offline evaluation (zero network downloads, zero `run_metric_caching.py` calls, zero writes to `/home/hnh/rfworld_work/navtest_cache/`):
 
 ```bash
 /home/hnh/rfworld_work/conda_env/bin/python -u orig_run/eval_navtest_multi.py \
-  --target v1b::/path/to/v1b_checkpoint.ckpt::/home/hnh/rfworld_work/eval_v1b \
-  --target v1c::/path/to/v1c_checkpoint.ckpt::/home/hnh/rfworld_work/eval_v1c \
+  --target original::/path/to/original_checkpoint.ckpt::/home/hnh/rfworld_work/eval_original \
   --stage-dir /home/hnh/rfworld_work/stage_offline_eval \
   --use-cache-dir /home/hnh/rfworld_work/navtest_cache \
   --candidate-counts 1024,512,256
