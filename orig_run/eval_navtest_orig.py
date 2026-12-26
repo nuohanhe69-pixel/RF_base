@@ -28,19 +28,79 @@ import pickle
 import shutil
 import subprocess
 import sys
-import tarfile
-import threading
 import time
 import traceback
-import urllib.request
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = SCRIPT_DIR.parent
+
+if __package__:
+    from .navtest_stream_utils import (
+        DEFAULT_DOWNLOAD_SOURCES,
+        DEFAULT_PROXY,
+        EXPECTED_RFWORLD_BASELINE_TAG,
+        EXPECTED_RFWORLD_FILE_COUNT,
+        EXPECTED_RFWORLD_HEAD,
+        EXPECTED_RFWORLD_TREE_SHA256,
+        METRIC_COLS,
+        MIN_C_FREE_GIB,
+        MIN_E_FREE_GIB,
+        MIN_RAM_AVAIL_MB,
+        SourceSpec,
+        atomic_write_json,
+        atomic_write_text,
+        compute_forbidden_write_roots,
+        compute_rfworld_tree_sha256,
+        configure_geo_env,
+        is_log_ready_on_disk,
+        is_shard_done_marker_valid,
+        parse_download_sources,
+        remove_shard_done_markers,
+        resolve_url_and_size,
+        run_host_safety_guard,
+        shard_marker_path,
+        stream_shard_with_fallback as _stream_shard_with_fallback,
+        stream_tar_url as _stream_tar_url,
+        validate_output_dir,
+        write_shard_done_marker,
+    )
+else:
+    if str(SCRIPT_DIR) not in sys.path:
+        sys.path.insert(0, str(SCRIPT_DIR))
+    from navtest_stream_utils import (
+        DEFAULT_DOWNLOAD_SOURCES,
+        DEFAULT_PROXY,
+        EXPECTED_RFWORLD_BASELINE_TAG,
+        EXPECTED_RFWORLD_FILE_COUNT,
+        EXPECTED_RFWORLD_HEAD,
+        EXPECTED_RFWORLD_TREE_SHA256,
+        METRIC_COLS,
+        MIN_C_FREE_GIB,
+        MIN_E_FREE_GIB,
+        MIN_RAM_AVAIL_MB,
+        SourceSpec,
+        atomic_write_json,
+        atomic_write_text,
+        compute_forbidden_write_roots,
+        compute_rfworld_tree_sha256,
+        configure_geo_env,
+        is_log_ready_on_disk,
+        is_shard_done_marker_valid,
+        parse_download_sources,
+        remove_shard_done_markers,
+        resolve_url_and_size,
+        run_host_safety_guard,
+        shard_marker_path,
+        stream_shard_with_fallback as _stream_shard_with_fallback,
+        stream_tar_url as _stream_tar_url,
+        validate_output_dir,
+        write_shard_done_marker,
+    )
 
 RFW_ROOT = Path(os.environ.get("RFW_ROOT", "/home/hnh/rfworld_work")).resolve()
 DEFAULT_REPO_ROOT = Path(os.environ.get("RFWORLD_REPO", str(PROJECT_ROOT / "RFWorld"))).resolve()
@@ -48,14 +108,7 @@ DEFAULT_DATA_ROOT = Path(os.environ.get("RFWORLD_DATA_ROOT", str(RFW_ROOT / "dat
 DEFAULT_SAFETY_SCRIPT = Path(os.environ.get("SAFETY_SCRIPT", str(SCRIPT_DIR / "check_host_safety.sh"))).resolve()
 HF_BASE = os.environ.get("HF_ENDPOINT", "https://hf-mirror.com").rstrip("/")
 
-EXPECTED_HEAD = "e7435529742d6090676bc901363bdbc3207da9f2"
-EXPECTED_RFWORLD_BASELINE_TAG = "upstream-e7435529"
-EXPECTED_RFWORLD_TREE_SHA256 = "60f0652049bfd91fd3f89618c8ed12abc40a396515f6e9f0b50f8bb3a1373576"
-EXPECTED_RFWORLD_FILE_COUNT = 147
-
-MIN_C_FREE_GIB = float(os.environ.get("MIN_C_FREE_GIB", "12.0"))
-MIN_E_FREE_GIB = float(os.environ.get("MIN_E_FREE_GIB", "15.0"))
-MIN_RAM_AVAIL_MB = float(os.environ.get("MIN_RAM_AVAIL_MB", "2560.0"))
+EXPECTED_HEAD = EXPECTED_RFWORLD_HEAD
 
 
 def _preparse_boot_paths(argv: Optional[Sequence[str]]) -> Tuple[Path, Path, Path]:
@@ -73,40 +126,14 @@ def _preparse_boot_paths(argv: Optional[Sequence[str]]) -> Tuple[Path, Path, Pat
 
 def _configure_geo_env() -> Dict[str, str]:
     """Auto-inject PROJ_DATA, PROJ_LIB, GDAL_DATA from conda prefix before importing geo libs."""
-    prefix = Path(os.environ.get("CONDA_PREFIX") or sys.prefix).resolve()
-    injected: Dict[str, str] = {}
-    proj_dir = prefix / "share" / "proj"
-    if proj_dir.is_dir():
-        os.environ.setdefault("PROJ_DATA", str(proj_dir))
-        os.environ.setdefault("PROJ_LIB", str(proj_dir))
-        if (proj_dir / "copyright_and_licenses.csv").is_file():
-            os.environ.setdefault("PROJ_NETWORK", "OFF")
-        injected["PROJ_DATA"] = os.environ["PROJ_DATA"]
-        injected["PROJ_LIB"] = os.environ["PROJ_LIB"]
-    gdal_dir = prefix / "share" / "gdal"
-    if gdal_dir.is_dir():
-        os.environ.setdefault("GDAL_DATA", str(gdal_dir))
-        injected["GDAL_DATA"] = os.environ["GDAL_DATA"]
-    gdal_plugins = prefix / "lib" / "gdalplugins"
-    if gdal_plugins.is_dir():
-        os.environ.setdefault("GDAL_DRIVER_PATH", str(gdal_plugins))
-        injected["GDAL_DRIVER_PATH"] = os.environ["GDAL_DRIVER_PATH"]
-    os.environ.setdefault("CPL_ZIP_ENCODING", "UTF-8")
-    return injected
+    return configure_geo_env()
 
 
 REPO_ROOT, DATA_ROOT, SAFETY_SCRIPT = _preparse_boot_paths(sys.argv[1:])
 TEST_LOGS_DIR = DATA_ROOT / "navsim_logs" / "test"
 INJECTED_GEO_ENV = _configure_geo_env()
 
-FORBIDDEN_WRITE_ROOTS = (
-    (RFW_ROOT / "exp" / "stream_eval").resolve(),
-    (RFW_ROOT / "exp").resolve(),
-    DATA_ROOT,
-    (RFW_ROOT / "RFWorld").resolve(),
-    REPO_ROOT,
-    PROJECT_ROOT,
-)
+FORBIDDEN_WRITE_ROOTS = compute_forbidden_write_roots(RFW_ROOT, DATA_ROOT, REPO_ROOT, PROJECT_ROOT)
 
 # Guarantee unpatched RFWorld is imported BEFORE anything else
 if str(REPO_ROOT) in sys.path:
@@ -143,44 +170,11 @@ else:
 
 SCORING_CONFIG = REPO_ROOT / "navsim/planning/script/config/pdm_scoring/default_scoring_parameters.yaml"
 ANCHOR_PATH = DATA_ROOT / "planning" / "trajectory_anchors_1024.npy"
-METRIC_COLS = [
-    "no_at_fault_collisions",
-    "drivable_area_compliance",
-    "driving_direction_compliance",
-    "ego_progress",
-    "time_to_collision_within_bound",
-    "comfort",
-    "score",
-]
 
 
 def log(msg: str) -> None:
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     print(f"[{ts}] {msg}", flush=True)
-
-
-def compute_rfworld_tree_sha256(root: Path) -> Tuple[str, int]:
-    root = root.resolve()
-    h = hashlib.sha256()
-    entries: List[Tuple[str, Path]] = []
-    for p in root.rglob("*"):
-        if not p.is_file():
-            continue
-        rel = p.relative_to(root)
-        parts = rel.parts
-        if any(part in (".git", "__pycache__") or part.endswith(".egg-info") for part in parts):
-            continue
-        if p.suffix in (".pyc", ".pyo") or p.name == ".DS_Store":
-            continue
-        entries.append((rel.as_posix(), p))
-    entries.sort(key=lambda x: x[0])
-    for rel_posix, p in entries:
-        fh = hashlib.sha256()
-        with p.open("rb") as f:
-            for chunk in iter(lambda: f.read(1 << 20), b""):
-                fh.update(chunk)
-        h.update(f"{rel_posix}\t{fh.hexdigest()}\n".encode("utf-8"))
-    return h.hexdigest(), len(entries)
 
 
 def verify_unpatched_repo_and_imports() -> str:
@@ -243,19 +237,7 @@ def verify_unpatched_repo_and_imports() -> str:
 
 
 def validate_eval_root(eval_root: Path) -> Path:
-    resolved = eval_root.expanduser().resolve()
-    for forbidden in FORBIDDEN_WRITE_ROOTS:
-        if resolved == forbidden:
-            raise ValueError(f"Refusing to write into forbidden directory: {resolved}")
-        try:
-            resolved.relative_to(forbidden)
-            raise ValueError(
-                f"Refusing to write inside protected directory {forbidden}: got {resolved}"
-            )
-        except ValueError as exc:
-            if "Refusing to write" in str(exc):
-                raise
-    return resolved
+    return validate_output_dir(eval_root, FORBIDDEN_WRITE_ROOTS, label="eval_root", reject_ancestors=True)
 
 
 def build_streaming_sensor_config(slice_indices: List[int]) -> SensorConfig:
@@ -278,51 +260,12 @@ def build_streaming_sensor_config(slice_indices: List[int]) -> SensorConfig:
 
 
 def run_safety_guard() -> Dict[str, Optional[float]]:
-    if SAFETY_SCRIPT.is_file():
-        res = subprocess.run([str(SAFETY_SCRIPT)], capture_output=True, text=True)
-        if res.returncode != 0:
-            raise RuntimeError(f"Safety guard triggered! stdout={res.stdout} stderr={res.stderr}")
-
-    c_free_gib: Optional[float] = None
-    if Path("/mnt/c").is_dir():
-        st_c = os.statvfs("/mnt/c")
-        c_free_gib = round((st_c.f_bavail * st_c.f_frsize) / (1024 ** 3), 2)
-        if c_free_gib < MIN_C_FREE_GIB:
-            raise RuntimeError(
-                f"Windows C: free space too low: {c_free_gib:.2f} GiB (< {MIN_C_FREE_GIB:.2f} GiB guard)"
-            )
-
-    e_free_gib: Optional[float] = None
-    if Path("/mnt/e").is_dir():
-        st_e = os.statvfs("/mnt/e")
-        e_free_gib = round((st_e.f_bavail * st_e.f_frsize) / (1024 ** 3), 2)
-        if e_free_gib < MIN_E_FREE_GIB:
-            raise RuntimeError(
-                f"Windows E: (ext4.vhdx host) free space too low: {e_free_gib:.2f} GiB (< {MIN_E_FREE_GIB:.2f} GiB guard)"
-            )
-
-    mem_avail_mib: Optional[float] = None
-    meminfo_path = Path("/proc/meminfo")
-    if meminfo_path.is_file():
-        with meminfo_path.open("r", encoding="utf-8") as f:
-            for line in f:
-                if line.startswith("MemAvailable:"):
-                    mem_avail_mib = round(int(line.split()[1]) / 1024.0, 1)
-                    break
-        if mem_avail_mib is not None and mem_avail_mib < MIN_RAM_AVAIL_MB:
-            raise RuntimeError(
-                f"WSL2 available RAM too low: {mem_avail_mib:.1f} MiB (< {MIN_RAM_AVAIL_MB:.1f} MiB guard)"
-            )
-
-    return {"c_free_gib": c_free_gib, "e_free_gib": e_free_gib, "ram_avail_mib": mem_avail_mib}
-
-
-def resolve_url_and_size(url: str) -> Tuple[str, int]:
-    req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "curl/8.0"})
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        final_url = resp.geturl()
-        size = int(resp.headers["Content-Length"])
-    return final_url, size
+    return run_host_safety_guard(
+        SAFETY_SCRIPT,
+        min_c_gib=MIN_C_FREE_GIB,
+        min_e_gib=MIN_E_FREE_GIB,
+        min_ram_mib=MIN_RAM_AVAIL_MB,
+    )
 
 
 def stream_tar_url(
@@ -333,132 +276,78 @@ def stream_tar_url(
     chunk_mb: int = 4,
     max_retries: int = 5,
     required_rel_paths: Optional[Set[str]] = None,
-) -> None:
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    chunk_size = chunk_mb * 1024 * 1024
+    *,
+    proxy_url: Optional[str] = None,
+    bypass_env_proxy: bool = False,
+    source_label: Optional[str] = None,
+    use_requests: Optional[bool] = None,
+    connect_timeout: float = 15.0,
+    read_timeout: float = 60.0,
+    inner_retries: int = 9,
+    chunk_bytes: Optional[int] = None,
+    refresh_cooldown_s: float = 2.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> Dict[str, Any]:
+    return _stream_tar_url(
+        url,
+        dest_dir,
+        strip_components=strip_components,
+        n_workers=n_workers,
+        chunk_mb=chunk_mb,
+        max_retries=max_retries,
+        required_rel_paths=required_rel_paths,
+        proxy_url=proxy_url,
+        bypass_env_proxy=bypass_env_proxy,
+        source_label=source_label,
+        use_requests=use_requests,
+        connect_timeout=connect_timeout,
+        read_timeout=read_timeout,
+        inner_retries=inner_retries,
+        chunk_bytes=chunk_bytes,
+        refresh_cooldown_s=refresh_cooldown_s,
+        sleep_fn=sleep_fn,
+        log_fn=log,
+    )
 
-    for outer_attempt in range(1, max_retries + 1):
-        t0 = time.time()
-        try:
-            final_url, total = resolve_url_and_size(url)
-            ranges = [(s, min(s + chunk_size - 1, total - 1)) for s in range(0, total, chunk_size)]
-            log(
-                f"Streaming {url.split('/')[-1]} ({total / 1048576:.1f} MiB, {len(ranges)} chunks, "
-                f"{n_workers} threads, filtered={required_rel_paths is not None})..."
-            )
 
-            stop_evt = threading.Event()
-
-            def fetch_chunk(idx: int) -> bytes:
-                start, end = ranges[idx]
-                expected = end - start + 1
-                cur_url = final_url
-                for attempt in range(1, 10):
-                    if stop_evt.is_set():
-                        raise RuntimeError("Feeder stopped")
-                    try:
-                        req = urllib.request.Request(
-                            cur_url,
-                            headers={
-                                "Range": f"bytes={start}-{end}",
-                                "User-Agent": "curl/8.0",
-                            },
-                        )
-                        with urllib.request.urlopen(req, timeout=60) as resp:
-                            data = resp.read()
-                        if len(data) != expected:
-                            raise IOError(f"Chunk {idx} short read {len(data)} != {expected}")
-                        return data
-                    except Exception as e:
-                        if attempt == 9:
-                            raise RuntimeError(f"Chunk {idx} failed after 9 tries: {e}") from e
-                        time.sleep(min(2 * attempt, 15))
-                        if attempt in (3, 6):
-                            try:
-                                cur_url, _ = resolve_url_and_size(url)
-                            except Exception:
-                                pass
-                raise RuntimeError("Unreachable")
-
-            r_fd, w_fd = os.pipe()
-            writer_err: List[BaseException] = []
-
-            def feeder() -> None:
-                bytes_fed = 0
-                window = max(n_workers * 2, 16)
-                try:
-                    with os.fdopen(w_fd, "wb", buffering=1024 * 1024) as wf:
-                        with ThreadPoolExecutor(max_workers=n_workers) as pool:
-                            futures: Dict[int, Any] = {}
-                            next_submit = 0
-                            for idx in range(len(ranges)):
-                                if stop_evt.is_set():
-                                    break
-                                while next_submit < len(ranges) and len(futures) < window:
-                                    futures[next_submit] = pool.submit(fetch_chunk, next_submit)
-                                    next_submit += 1
-                                data = futures.pop(idx).result()
-                                wf.write(data)
-                                bytes_fed += len(data)
-                                del data
-                                if (idx + 1) % 128 == 0 or (idx + 1) == len(ranges):
-                                    dt = max(time.time() - t0, 1e-3)
-                                    log(
-                                        f"  -> {url.split('/')[-1]}: {bytes_fed/1048576:.1f}/{total/1048576:.1f} MiB "
-                                        f"({bytes_fed/dt/1048576:.2f} MiB/s)"
-                                    )
-                except BaseException as exc:
-                    writer_err.append(exc)
-
-            t_feed = threading.Thread(target=feeder, daemon=True)
-            t_feed.start()
-
-            kept_files = 0
-            skipped_files = 0
-            kept_bytes = 0
-            try:
-                with os.fdopen(r_fd, "rb", buffering=1024 * 1024) as rf:
-                    with tarfile.open(fileobj=rf, mode="r|gz") as tf:
-                        for member in tf:
-                            if not member.isfile():
-                                continue
-                            parts = member.name.lstrip("./").split("/")
-                            if len(parts) <= strip_components:
-                                continue
-                            rel = "/".join(parts[strip_components:])
-                            if required_rel_paths is not None and rel not in required_rel_paths:
-                                skipped_files += 1
-                                continue
-                            out_path = dest_dir / rel
-                            out_path.parent.mkdir(parents=True, exist_ok=True)
-                            src = tf.extractfile(member)
-                            if src is not None:
-                                if out_path.exists() or out_path.is_symlink():
-                                    out_path.unlink()
-                                with open(out_path, "wb") as out_f:
-                                    shutil.copyfileobj(src, out_f, length=262144)
-                                kept_files += 1
-                                kept_bytes += member.size
-            except BaseException:
-                stop_evt.set()
-                raise
-            finally:
-                t_feed.join(timeout=30)
-
-            if writer_err:
-                raise writer_err[0]
-
-            dt = max(time.time() - t0, 1e-3)
-            log(
-                f"[OK] Streamed {url.split('/')[-1]} in {dt:.1f}s ({total/dt/1048576:.2f} MiB/s) | "
-                f"kept={kept_files} files ({kept_bytes/1048576:.1f} MiB), skipped={skipped_files}"
-            )
-            return
-        except Exception as exc:
-            log(f"[WARN] Stream attempt {outer_attempt}/{max_retries} failed for {url.split('/')[-1]}: {exc}")
-            if outer_attempt == max_retries:
-                raise
-            time.sleep(5 * outer_attempt)
+def stream_shard_with_fallback(
+    kind: str,
+    shard_idx: int,
+    dest_dir: Path,
+    sources: Sequence[SourceSpec],
+    *,
+    dl_workers: int = 4,
+    strip_components: int = 3,
+    chunk_mb: int = 4,
+    max_retries: int = 3,
+    required_rel_paths: Optional[Set[str]] = None,
+    use_requests: Optional[bool] = None,
+    connect_timeout: float = 15.0,
+    read_timeout: float = 60.0,
+    inner_retries: int = 9,
+    chunk_bytes: Optional[int] = None,
+    refresh_cooldown_s: float = 2.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> Dict[str, Any]:
+    return _stream_shard_with_fallback(
+        kind,
+        shard_idx,
+        dest_dir,
+        sources,
+        dl_workers=dl_workers,
+        strip_components=strip_components,
+        chunk_mb=chunk_mb,
+        max_retries=max_retries,
+        required_rel_paths=required_rel_paths,
+        use_requests=use_requests,
+        connect_timeout=connect_timeout,
+        read_timeout=read_timeout,
+        inner_retries=inner_retries,
+        chunk_bytes=chunk_bytes,
+        refresh_cooldown_s=refresh_cooldown_s,
+        sleep_fn=sleep_fn,
+        log_fn=log,
+    )
 
 
 def build_navtest_manifest() -> Tuple[SceneLoader, Dict[str, List[str]], Dict[str, Set[str]]]:
@@ -516,7 +405,13 @@ def evaluation_identity(
     }
 
 
-def bind_eval_root(root: Path, identity: Dict[str, Any], *, check_only: bool = False) -> None:
+def bind_eval_root(
+    root: Path,
+    identity: Dict[str, Any],
+    *,
+    check_only: bool = False,
+    allow_existing_max_logs: bool = False,
+) -> None:
     """Only reuse full evaluation logs whose inputs match this run exactly."""
     path = root / "evaluation_manifest.json"
     if path.is_file():
@@ -524,7 +419,11 @@ def bind_eval_root(root: Path, identity: Dict[str, Any], *, check_only: bool = F
         if previous != identity:
             diff = sorted(k for k in set(previous) | set(identity) if previous.get(k) != identity.get(k))
             raise RuntimeError(f"Evaluation inputs differ ({diff}). Choose a new --eval-root: {root}")
-        if identity["max_logs"] is not None and any(root.glob("scores_*/*.csv")):
+        if (
+            not allow_existing_max_logs
+            and identity["max_logs"] is not None
+            and any(root.glob("scores_*/*.csv"))
+        ):
             raise RuntimeError("A --max-logs preflight must run fresh inference. Choose a new --eval-root.")
         return
     # Never assign an identity retroactively to results generated by older scripts.
@@ -587,16 +486,6 @@ def is_log_completed(
                 return False
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return False
-    return True
-
-
-def is_log_ready_on_disk(blobs_dir: Path, log_name: str, req_files: Set[str]) -> bool:
-    log_dir = blobs_dir / log_name
-    if not log_dir.is_dir():
-        return False
-    for rel in req_files:
-        if not (blobs_dir / rel).is_file():
-            return False
     return True
 
 
@@ -787,8 +676,14 @@ def evaluate_ready_logs(
     candidate_counts: Tuple[int, ...],
     pdm_workers: int = 4,
     cache_workers: int = 4,
+    *,
+    build_cache: bool = True,
+    cleanup_staged: bool = True,
 ) -> None:
-    build_batch_metric_cache(eval_root, metric_cache_batch, ready_logs, max_workers=cache_workers)
+    if build_cache:
+        build_batch_metric_cache(eval_root, metric_cache_batch, ready_logs, max_workers=cache_workers)
+    elif not metric_cache_batch.is_dir():
+        raise FileNotFoundError(f"External metric cache directory not found: {metric_cache_batch}")
     metric_cache_loader = MetricCacheLoader(metric_cache_batch)
 
     navtest_cfg = OmegaConf.load(
@@ -891,14 +786,17 @@ def evaluate_ready_logs(
         tmp_g.write_text(json.dumps(log_gate_accum[log_name], indent=2))
         os.replace(tmp_g, final_g)
 
-    for log_name in ready_logs:
-        ldir = blobs_dir / log_name
-        if ldir.exists():
-            shutil.rmtree(ldir)
-    if metric_cache_batch.exists():
-        shutil.rmtree(metric_cache_batch)
+    if cleanup_staged:
+        for log_name in ready_logs:
+            ldir = blobs_dir / log_name
+            if ldir.exists():
+                shutil.rmtree(ldir)
+        if metric_cache_batch.exists():
+            shutil.rmtree(metric_cache_batch)
+        log(f"[OK] Cleaned temp sensor blobs & metric_cache_batch for {len(ready_logs)} completed logs")
+    else:
+        log(f"[OK] Preserved external staged blobs & metric_cache_batch for {len(ready_logs)} completed logs")
     gc.collect()
-    log(f"[OK] Cleaned temp sensor blobs & metric_cache_batch for {len(ready_logs)} completed logs")
 
 
 def aggregate_progress(
@@ -957,7 +855,9 @@ def aggregate_progress(
                 avg_row["token"] = "average"
                 avg_row["valid"] = True
                 merged_with_avg = pd.concat([merged, pd.DataFrame([avg_row])], ignore_index=True)
-                merged_with_avg.to_csv(eval_root / f"final_navtest_{n}.csv", index=False)
+                tmp_final_csv = eval_root / f".final_navtest_{n}.csv.tmp"
+                merged_with_avg.to_csv(tmp_final_csv, index=False)
+                os.replace(tmp_final_csv, eval_root / f"final_navtest_{n}.csv")
 
         tot_tok = 0
         s_vp = np.zeros(9, dtype=np.float64)
@@ -981,16 +881,35 @@ def aggregate_progress(
         if write_final:
             if tot_tok != 12146:
                 raise RuntimeError(f"Expected 12146 gate records, got {tot_tok}")
-            (eval_root / "final_gate_stats.json").write_text(json.dumps(summary["gate_stats"], indent=2))
+            atomic_write_json(eval_root / "final_gate_stats.json", summary["gate_stats"])
 
     summary["resources"] = run_safety_guard()
-    (eval_root / "progress.json").write_text(json.dumps(summary, indent=2))
+    atomic_write_json(eval_root / "progress.json", summary)
     if write_final:
-        (eval_root / "final_summary.json").write_text(json.dumps(summary, indent=2))
+        atomic_write_json(eval_root / "final_summary.json", summary)
     return summary
 
 
-def main() -> None:
+def _parse_only_logs(raw: Optional[str], valid_logs: Set[str]) -> Optional[List[str]]:
+    if raw is None:
+        return None
+    parsed: List[str] = []
+    seen: Set[str] = set()
+    for part in raw.split(","):
+        name = part.strip()
+        if not name:
+            continue
+        if name not in valid_logs:
+            raise ValueError(f"Unknown log name in --only-logs: {name!r}")
+        if name not in seen:
+            seen.add(name)
+            parsed.append(name)
+    if not parsed:
+        raise ValueError("--only-logs was provided but contained no log names")
+    return parsed
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Isolated 32-shard streaming navtest evaluator for unpatched RFWorld (e7435529)."
     )
@@ -1010,9 +929,28 @@ def main() -> None:
         default="1024,512,256",
         help="Comma-separated candidate counts (default: 1024,512,256; use 1024 for fastest Table 1 eval)",
     )
+    parser.add_argument(
+        "--download-sources",
+        type=str,
+        default=",".join(DEFAULT_DOWNLOAD_SOURCES),
+        help="Ordered comma-separated download sources (default: modelscope,hf-mirror; optional: hf-proxy)",
+    )
+    parser.add_argument(
+        "--proxy",
+        type=str,
+        default=DEFAULT_PROXY,
+        help=f"HTTP proxy URL used by hf-proxy source (default: {DEFAULT_PROXY})",
+    )
+    parser.add_argument(
+        "--hf-endpoint",
+        type=str,
+        default=None,
+        help="Legacy explicit HF endpoint override (e.g. https://hf-mirror.com); overrides --download-sources when set",
+    )
     parser.add_argument("--start-shard", type=int, default=0)
     parser.add_argument("--end-shard", type=int, default=31)
     parser.add_argument("--dl-workers", type=int, default=8)
+    parser.add_argument("--dl-retries", type=int, default=3, help="Outer retry attempts per download source before fallback")
     parser.add_argument("--pdm-workers", type=int, default=4)
     parser.add_argument("--cache-workers", type=int, default=4)
     parser.add_argument(
@@ -1023,10 +961,73 @@ def main() -> None:
     )
     parser.add_argument("--skip-download-if-present", action="store_true")
     parser.add_argument("--check-only", action="store_true", help="Verify imports, guards, manifest, and GPU model load, then exit")
-    args = parser.parse_args()
+    parser.add_argument(
+        "--external-blobs-dir",
+        type=Path,
+        default=None,
+        help="Read-only pre-staged sensor blobs directory (disables download and blob cleanup)",
+    )
+    parser.add_argument(
+        "--external-metric-cache-dir",
+        type=Path,
+        default=None,
+        help="Read-only pre-staged metric_cache_batch directory (disables cache build and cache cleanup)",
+    )
+    parser.add_argument(
+        "--only-logs",
+        type=str,
+        default=None,
+        help="Comma-separated navtest log names to evaluate (manifest stays bound to full 12,146-scene run)",
+    )
+    parser.add_argument(
+        "--skip-finalize",
+        action="store_true",
+        help="Skip final 12,146-scene / dryrun aggregation (use --finalize-only once all shards finish)",
+    )
+    parser.add_argument(
+        "--finalize-only",
+        action="store_true",
+        help="Validate all committed per-log CSVs/gate_stats and write final_navtest_*.csv + final_summary.json without GPU load",
+    )
+    parser.add_argument(
+        "--dump-manifest",
+        type=Path,
+        default=None,
+        help="Write verified manifest + identity JSON after pre-flight checks (used by eval_navtest_multi.py)",
+    )
+    parser.add_argument(
+        "--shard-idx",
+        type=int,
+        default=None,
+        help="Optional shard index tag recorded in progress.json during staged child runs",
+    )
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> None:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
 
     if args.max_logs is not None and args.max_logs < 1:
         raise ValueError(f"--max-logs must be >= 1, got {args.max_logs}")
+    if args.dl_workers < 1 or args.pdm_workers < 1 or args.cache_workers < 1 or args.dl_retries < 1:
+        raise ValueError("Worker counts and --dl-retries must be >= 1")
+    if args.start_shard < 0 or args.end_shard > 31 or args.start_shard > args.end_shard:
+        raise ValueError(f"Invalid shard range: {args.start_shard}..{args.end_shard} (must be within 0..31)")
+
+    staged_mode = (args.external_blobs_dir is not None) or (args.external_metric_cache_dir is not None)
+    if (args.external_blobs_dir is None) != (args.external_metric_cache_dir is None):
+        raise ValueError("Both --external-blobs-dir and --external-metric-cache-dir must be provided together")
+    if args.finalize_only and (args.check_only or staged_mode or args.only_logs is not None or args.skip_finalize):
+        raise ValueError(
+            "--finalize-only cannot be combined with --check-only, --external-*, --only-logs, or --skip-finalize"
+        )
+
+    sources = parse_download_sources(
+        args.download_sources,
+        proxy=args.proxy,
+        hf_endpoint=args.hf_endpoint,
+    )
 
     tree_sha = verify_unpatched_repo_and_imports()
     eval_root = validate_eval_root(args.eval_root)
@@ -1034,12 +1035,26 @@ def main() -> None:
     if not checkpoint_path.is_file():
         raise FileNotFoundError(f"Checkpoint file not found: {checkpoint_path}")
 
+    dump_manifest_path: Optional[Path] = None
+    if args.dump_manifest is not None:
+        dump_manifest_path = validate_output_dir(
+            args.dump_manifest, FORBIDDEN_WRITE_ROOTS, label="dump_manifest", reject_ancestors=True
+        )
+
     candidate_counts = tuple(int(x.strip()) for x in args.candidate_counts.split(",") if x.strip())
     if not candidate_counts or min(candidate_counts) <= 0 or len(set(candidate_counts)) != len(candidate_counts):
         raise ValueError("--candidate-counts requires unique positive counts")
 
-    blobs_dir = eval_root / "_tmp_sensor_blobs_test"
-    metric_cache_batch = eval_root / "_tmp_metric_cache_batch"
+    if staged_mode:
+        blobs_dir = args.external_blobs_dir.expanduser().resolve()
+        metric_cache_batch = args.external_metric_cache_dir.expanduser().resolve()
+        if not blobs_dir.is_dir():
+            raise FileNotFoundError(f"External blobs directory not found: {blobs_dir}")
+        if not metric_cache_batch.is_dir():
+            raise FileNotFoundError(f"External metric cache directory not found: {metric_cache_batch}")
+    else:
+        blobs_dir = eval_root / "_tmp_sensor_blobs_test"
+        metric_cache_batch = eval_root / "_tmp_metric_cache_batch"
 
     t_start = time.time()
     log("=== Initializing Isolated RFWorld (e7435529) Streaming navtest Evaluator ===")
@@ -1048,7 +1063,13 @@ def main() -> None:
     log(f"geo_env             = {INJECTED_GEO_ENV}")
     log(f"checkpoint          = {checkpoint_path}")
     log(f"eval_root           = {eval_root}")
-    log(f"candidates          = {candidate_counts} | max_logs={args.max_logs}")
+    log(
+        f"candidates          = {candidate_counts} | max_logs={args.max_logs} | "
+        f"staged={staged_mode} | finalize_only={args.finalize_only}"
+    )
+    if not staged_mode and not args.finalize_only:
+        src_desc = ", ".join(f"{s.name}(w={s.effective_workers(args.dl_workers)})" for s in sources)
+        log(f"download_sources    = [{src_desc}] (retries/source={args.dl_retries})")
 
     res0 = run_safety_guard()
     log(f"Initial resources: {res0}")
@@ -1057,20 +1078,250 @@ def main() -> None:
     target_logs = set(log_to_tokens.keys())
     log(f"Loaded navtest manifest: {len(target_logs)} logs, 12146 tokens")
 
+    only_logs = _parse_only_logs(args.only_logs, target_logs)
     identity = evaluation_identity(checkpoint_path, log_to_tokens, candidate_counts, tree_sha, args.max_logs)
     log(f"checkpoint_sha256   = {identity['checkpoint_sha256']}")
-    bind_eval_root(eval_root, identity, check_only=True)
+
+    if args.finalize_only:
+        if not (eval_root / "evaluation_manifest.json").is_file():
+            raise RuntimeError(f"Cannot --finalize-only: missing evaluation_manifest.json in {eval_root}")
+        bind_eval_root(eval_root, identity, check_only=True, allow_existing_max_logs=True)
+        completed_set = {
+            l for l, toks in log_to_tokens.items() if is_log_completed(eval_root, l, toks, candidate_counts)
+        }
+        last_shard_val = args.shard_idx if args.shard_idx is not None else args.end_shard
+        if args.max_logs is not None:
+            if len(completed_set) < args.max_logs:
+                raise RuntimeError(
+                    f"Dry-run incomplete: completed {len(completed_set)} logs < requested --max-logs={args.max_logs}"
+                )
+            dryrun_summary = aggregate_progress(
+                eval_root,
+                checkpoint_path,
+                log_to_tokens,
+                candidate_counts=candidate_counts,
+                last_shard=last_shard_val,
+                t_start=t_start,
+                identity=identity,
+                write_final=False,
+                max_logs=args.max_logs,
+                tree_sha256=tree_sha,
+            )
+            atomic_write_json(eval_root / "dryrun_summary.json", dryrun_summary)
+            log(
+                f"=== [MAX-LOGS FINALIZE-ONLY PASS] Completed {len(completed_set)} log(s) "
+                f"({dryrun_summary['completed_tokens']} tokens) ==="
+            )
+            log(json.dumps(dryrun_summary, indent=2))
+            return
+
+        missing_logs = sorted(target_logs - completed_set)
+        if missing_logs:
+            raise RuntimeError(f"Incomplete evaluation! Missing {len(missing_logs)} logs: {missing_logs[:10]}")
+        final_summary = aggregate_progress(
+            eval_root,
+            checkpoint_path,
+            log_to_tokens,
+            candidate_counts=candidate_counts,
+            last_shard=last_shard_val,
+            t_start=t_start,
+            identity=identity,
+            write_final=True,
+            max_logs=None,
+            tree_sha256=tree_sha,
+        )
+        log("=== FULL 12,146-SCENARIO NAVTEST EVALUATION COMPLETE ===")
+        log(json.dumps(final_summary, indent=2))
+        return
+
+    allow_existing_max_logs = False
+    if staged_mode and args.only_logs is not None and args.skip_finalize and args.max_logs is not None:
+        allow_existing_max_logs = True
+
+    bind_eval_root(
+        eval_root,
+        identity,
+        check_only=True,
+        allow_existing_max_logs=allow_existing_max_logs,
+    )
+
+    if staged_mode:
+        completed_before = {
+            l for l, toks in log_to_tokens.items() if is_log_completed(eval_root, l, toks, candidate_counts)
+        }
+        if only_logs is not None:
+            if args.max_logs is not None:
+                overlap = [l for l in only_logs if l in completed_before]
+                if overlap:
+                    raise RuntimeError(
+                        f"A --max-logs preflight must run fresh inference (already completed: {overlap}). "
+                        "Choose a new --eval-root."
+                    )
+                if len(completed_before) + len(only_logs) > args.max_logs:
+                    raise RuntimeError(
+                        f"Requested --only-logs ({len(only_logs)}) plus completed ({len(completed_before)}) "
+                        f"exceeds --max-logs={args.max_logs}"
+                    )
+            staged_ready_logs = [l for l in only_logs if l not in completed_before]
+            missing_on_disk = [
+                l for l in staged_ready_logs if not is_log_ready_on_disk(blobs_dir, l, log_to_req_files[l])
+            ]
+            if missing_on_disk:
+                raise RuntimeError(
+                    f"External blobs dir {blobs_dir} is missing required files for logs: {missing_on_disk}"
+                )
+        else:
+            staged_ready_logs = sorted(
+                l for l in (target_logs - completed_before) if is_log_ready_on_disk(blobs_dir, l, log_to_req_files[l])
+            )
+            if args.max_logs is not None:
+                remaining_quota = max(0, args.max_logs - len(completed_before))
+                staged_ready_logs = staged_ready_logs[:remaining_quota]
+
+        if not args.check_only and not staged_ready_logs:
+            bind_eval_root(eval_root, identity, allow_existing_max_logs=allow_existing_max_logs)
+            prog = aggregate_progress(
+                eval_root,
+                checkpoint_path,
+                log_to_tokens,
+                candidate_counts=candidate_counts,
+                last_shard=args.shard_idx if args.shard_idx is not None else -1,
+                t_start=t_start,
+                identity=identity,
+                write_final=False,
+                max_logs=args.max_logs,
+                tree_sha256=tree_sha,
+            )
+            log(f"[STAGED] 0 uncompleted logs to evaluate ({prog['completed_logs']}/{len(target_logs)} done).")
+            if args.skip_finalize:
+                return
+            completed_set = {
+                l for l, toks in log_to_tokens.items() if is_log_completed(eval_root, l, toks, candidate_counts)
+            }
+            if args.max_logs is not None:
+                if len(completed_set) < args.max_logs:
+                    raise RuntimeError(
+                        f"Dry-run incomplete: completed {len(completed_set)} logs < requested --max-logs={args.max_logs}"
+                    )
+                atomic_write_json(eval_root / "dryrun_summary.json", prog)
+                return
+            missing_logs = sorted(target_logs - completed_set)
+            if missing_logs:
+                raise RuntimeError(f"Incomplete evaluation! Missing {len(missing_logs)} logs: {missing_logs[:10]}")
+            aggregate_progress(
+                eval_root,
+                checkpoint_path,
+                log_to_tokens,
+                candidate_counts=candidate_counts,
+                last_shard=args.shard_idx if args.shard_idx is not None else args.end_shard,
+                t_start=t_start,
+                identity=identity,
+                write_final=True,
+                max_logs=None,
+                tree_sha256=tree_sha,
+            )
+            return
+
     agent = load_rfworld_agent_gpu(checkpoint_path)
     if file_sha256(checkpoint_path) != identity["checkpoint_sha256"]:
         raise RuntimeError("Checkpoint changed during loading. Evaluate an immutable snapshot.")
     log("Loaded unpatched RFWorldAgent on cuda:0 (IEEE-FP32, allow_tf32=False, sensor_cfg=cur_cam+4lidar)")
 
+    if dump_manifest_path is not None:
+        manifest_payload = {
+            "schema": 1,
+            "checkpoint": str(checkpoint_path),
+            "eval_root": str(eval_root),
+            "rfworld_tree_sha256": tree_sha,
+            "candidate_counts": list(candidate_counts),
+            "max_logs": args.max_logs,
+            "identity": identity,
+            "log_to_tokens": {k: list(v) for k, v in sorted(log_to_tokens.items())},
+            "log_to_req_files": {k: sorted(v) for k, v in sorted(log_to_req_files.items())},
+        }
+        atomic_write_json(dump_manifest_path, manifest_payload)
+        log(f"[OK] Wrote verified manifest dump to {dump_manifest_path}")
+
     if args.check_only:
         log("[CHECK-ONLY PASS] All repo/tree-hash/guard/geo-env/manifest/checkpoint checks passed cleanly.")
         return
 
-    bind_eval_root(eval_root, identity)
+    bind_eval_root(eval_root, identity, allow_existing_max_logs=allow_existing_max_logs)
+
+    if staged_mode:
+        log(
+            f"[STAGED] Evaluating {len(staged_ready_logs)} log(s) using external blobs={blobs_dir} "
+            f"and external metric_cache={metric_cache_batch}"
+        )
+        evaluate_ready_logs(
+            eval_root,
+            blobs_dir,
+            metric_cache_batch,
+            staged_ready_logs,
+            log_to_tokens,
+            agent,
+            candidate_counts=candidate_counts,
+            pdm_workers=args.pdm_workers,
+            cache_workers=args.cache_workers,
+            build_cache=False,
+            cleanup_staged=False,
+        )
+        last_shard_val = args.shard_idx if args.shard_idx is not None else -1
+        prog = aggregate_progress(
+            eval_root,
+            checkpoint_path,
+            log_to_tokens,
+            candidate_counts=candidate_counts,
+            last_shard=last_shard_val,
+            t_start=t_start,
+            identity=identity,
+            write_final=False,
+            max_logs=args.max_logs,
+            tree_sha256=tree_sha,
+        )
+        m_main = prog["metrics_pct"].get(str(candidate_counts[0]), {})
+        log(
+            f"[STAGED PROGRESS] logs={prog['completed_logs']}/{len(target_logs)} | "
+            f"tokens={prog['completed_tokens']}/12146 | "
+            f"running N={candidate_counts[0]} PDMS={m_main.get('score')} "
+            f"(NC={m_main.get('no_at_fault_collisions')}, DAC={m_main.get('drivable_area_compliance')}, "
+            f"EP={m_main.get('ego_progress')})"
+        )
+        if args.skip_finalize:
+            log("[OK] Staged batch complete (--skip-finalize set; external staged inputs preserved).")
+            return
+        completed_set = {
+            l for l, toks in log_to_tokens.items() if is_log_completed(eval_root, l, toks, candidate_counts)
+        }
+        if args.max_logs is not None:
+            if len(completed_set) < args.max_logs:
+                raise RuntimeError(
+                    f"Dry-run incomplete: completed {len(completed_set)} logs < requested --max-logs={args.max_logs}"
+                )
+            atomic_write_json(eval_root / "dryrun_summary.json", prog)
+            log(f"=== [MAX-LOGS DRY-RUN PASS] Completed {len(completed_set)} log(s) ({prog['completed_tokens']} tokens) ===")
+            return
+        missing_logs = sorted(target_logs - completed_set)
+        if missing_logs:
+            raise RuntimeError(f"Incomplete evaluation! Missing {len(missing_logs)} logs: {missing_logs[:10]}")
+        final_summary = aggregate_progress(
+            eval_root,
+            checkpoint_path,
+            log_to_tokens,
+            candidate_counts=candidate_counts,
+            last_shard=last_shard_val,
+            t_start=t_start,
+            identity=identity,
+            write_final=True,
+            max_logs=None,
+            tree_sha256=tree_sha,
+        )
+        log("=== FULL 12,146-SCENARIO NAVTEST EVALUATION COMPLETE ===")
+        log(json.dumps(final_summary, indent=2))
+        return
+
     blobs_dir.mkdir(parents=True, exist_ok=True)
+    active_target_logs = set(only_logs) if only_logs is not None else target_logs
 
     completed_set = {
         l for l, toks in log_to_tokens.items() if is_log_completed(eval_root, l, toks, candidate_counts)
@@ -1082,8 +1333,9 @@ def main() -> None:
         completed_set = {
             l for l, toks in log_to_tokens.items() if is_log_completed(eval_root, l, toks, candidate_counts)
         }
-        if len(completed_set) == len(target_logs):
-            log("All navtest logs already completed! Stopping shard loop early.")
+        remaining_logs = active_target_logs - completed_set
+        if not remaining_logs:
+            log("All requested navtest logs already completed! Stopping shard loop early.")
             break
         if args.max_logs is not None and len(completed_set) >= args.max_logs:
             log(f"Reached --max-logs={args.max_logs} ({len(completed_set)} completed). Stopping shard loop.")
@@ -1094,43 +1346,76 @@ def main() -> None:
         run_safety_guard()
 
         ready_now = sorted(
-            l for l in (target_logs - completed_set) if is_log_ready_on_disk(blobs_dir, l, log_to_req_files[l])
+            l for l in remaining_logs if is_log_ready_on_disk(blobs_dir, l, log_to_req_files[l])
         )
         if not (args.skip_download_if_present and shard_idx == args.start_shard and ready_now):
             remaining_req_paths: Set[str] = set()
-            for rem_log in (target_logs - completed_set):
+            for rem_log in remaining_logs:
                 remaining_req_paths.update(log_to_req_files[rem_log])
 
-            cam_url = (
-                f"{HF_BASE}/datasets/OpenDriveLab/OpenScene/resolve/main/"
-                f"openscene-v1.1/openscene_sensor_test_camera/openscene_sensor_test_camera_{shard_idx}.tgz"
-            )
-            lid_url = (
-                f"{HF_BASE}/datasets/OpenDriveLab/OpenScene/resolve/main/"
-                f"openscene-v1.1/openscene_sensor_test_lidar/openscene_sensor_test_lidar_{shard_idx}.tgz"
-            )
-            stream_tar_url(
-                cam_url,
-                blobs_dir,
-                strip_components=3,
-                n_workers=args.dl_workers,
-                required_rel_paths=remaining_req_paths,
-            )
+            cam_ok, _ = is_shard_done_marker_valid(blobs_dir, "camera", shard_idx, remaining_logs)
+            if cam_ok:
+                log(
+                    f"[SKIP] Shard {shard_idx:02d} camera already staged "
+                    f"({shard_marker_path(blobs_dir, 'camera', shard_idx).name} valid)"
+                )
+            else:
+                cam_res = stream_shard_with_fallback(
+                    "camera",
+                    shard_idx,
+                    blobs_dir,
+                    sources,
+                    dl_workers=args.dl_workers,
+                    strip_components=3,
+                    max_retries=args.dl_retries,
+                    required_rel_paths=remaining_req_paths,
+                )
+                write_shard_done_marker(
+                    blobs_dir,
+                    "camera",
+                    shard_idx,
+                    source=cam_res.get("source"),
+                    requested_logs=remaining_logs,
+                    seen_logs=cam_res.get("seen_logs", []),
+                    extracted_rel_paths=cam_res.get("extracted_rel_paths", []),
+                    kept_bytes=cam_res.get("kept_bytes", 0),
+                )
+
             run_safety_guard()
-            stream_tar_url(
-                lid_url,
-                blobs_dir,
-                strip_components=3,
-                n_workers=args.dl_workers,
-                required_rel_paths=remaining_req_paths,
-            )
+            lid_ok, _ = is_shard_done_marker_valid(blobs_dir, "lidar", shard_idx, remaining_logs)
+            if lid_ok:
+                log(
+                    f"[SKIP] Shard {shard_idx:02d} lidar already staged "
+                    f"({shard_marker_path(blobs_dir, 'lidar', shard_idx).name} valid)"
+                )
+            else:
+                lid_res = stream_shard_with_fallback(
+                    "lidar",
+                    shard_idx,
+                    blobs_dir,
+                    sources,
+                    dl_workers=args.dl_workers,
+                    strip_components=3,
+                    max_retries=args.dl_retries,
+                    required_rel_paths=remaining_req_paths,
+                )
+                write_shard_done_marker(
+                    blobs_dir,
+                    "lidar",
+                    shard_idx,
+                    source=lid_res.get("source"),
+                    requested_logs=remaining_logs,
+                    seen_logs=lid_res.get("seen_logs", []),
+                    extracted_rel_paths=lid_res.get("extracted_rel_paths", []),
+                    kept_bytes=lid_res.get("kept_bytes", 0),
+                )
 
         for entry in list(blobs_dir.iterdir()):
-            if entry.is_dir() and (entry.name not in target_logs or entry.name in completed_set):
+            if entry.is_dir() and (entry.name not in active_target_logs or entry.name in completed_set):
                 shutil.rmtree(entry)
 
         ready_logs = sorted(
-            l for l in (target_logs - completed_set) if is_log_ready_on_disk(blobs_dir, l, log_to_req_files[l])
+            l for l in remaining_logs if is_log_ready_on_disk(blobs_dir, l, log_to_req_files[l])
         )
         if args.max_logs is not None:
             remaining_quota = max(0, args.max_logs - len(completed_set))
@@ -1153,6 +1438,7 @@ def main() -> None:
                 pdm_workers=args.pdm_workers,
                 cache_workers=args.cache_workers,
             )
+        remove_shard_done_markers(blobs_dir, shard_idx)
 
         prog = aggregate_progress(
             eval_root,
@@ -1181,6 +1467,10 @@ def main() -> None:
         if args.max_logs is not None and prog["completed_logs"] >= args.max_logs:
             break
 
+    if args.skip_finalize:
+        log("[OK] Shard loop finished (--skip-finalize set; run --finalize-only to emit final summaries).")
+        return
+
     completed_set = {
         l for l, toks in log_to_tokens.items() if is_log_completed(eval_root, l, toks, candidate_counts)
     }
@@ -1206,7 +1496,7 @@ def main() -> None:
             max_logs=args.max_logs,
             tree_sha256=tree_sha,
         )
-        (eval_root / "dryrun_summary.json").write_text(json.dumps(dryrun_summary, indent=2))
+        atomic_write_json(eval_root / "dryrun_summary.json", dryrun_summary)
         log(f"=== [MAX-LOGS DRY-RUN PASS] Completed {len(completed_set)} log(s) ({dryrun_summary['completed_tokens']} tokens) ===")
         log(json.dumps(dryrun_summary, indent=2))
         return
