@@ -55,7 +55,8 @@ class TestFFRun(unittest.TestCase):
         with tempfile.TemporaryDirectory() as work, patch.dict(os.environ, {"RFW_ROOT": work}):
             with self.assertRaisesRegex(ValueError, "navtest_cache"):
                 train.parse_args(["--output-dir", str(Path(work) / "navtest_cache" / "ff"), "--smoke-test"])
-        with tempfile.TemporaryDirectory() as tmp, patch.object(train.base, "run_training") as run, \
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"SAFETY_SCRIPT": ""}), \
+                patch.object(train.base, "run_training") as run, \
                 patch.object(train, "run_host_safety_guard", return_value={"c_free_gib": None}) as guard:
             train.main(["--output-dir", tmp, "--smoke-test"])
             guard.assert_called_once_with(train.DEFAULT_SAFETY_SCRIPT.resolve())
@@ -89,6 +90,9 @@ class TestFFRun(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "Safety guard triggered"):
                     train.main(["--output-dir", str(out_dir), "--smoke-test",
                                 "--safety-script", str(bad_script)])
+                with self.assertRaisesRegex(FileNotFoundError, "Host safety guard script not found"):
+                    train.main(["--output-dir", str(out_dir), "--smoke-test",
+                                "--safety-script", str(Path(tmp) / "missing_guard.sh")])
                 open_pkg.assert_not_called()
                 run.assert_not_called()
 
@@ -113,16 +117,20 @@ class TestFFRun(unittest.TestCase):
             self.assertIsNone(module.agent.ff_metrics)
             self.assertFalse(nested.exists())
 
-            # Uninitialized non-sanity end raises loudly instead of silently dropping metrics.
+            # Uninitialized non-sanity end raises loudly instead of silently dropping metrics,
+            # even if the agent does not yet define an ff_metrics attribute.
+            bare_module = SimpleNamespace(agent=SimpleNamespace())
+            cb.on_validation_epoch_end(sanity_trainer, bare_module)
+            self.assertIsNone(bare_module.agent.ff_metrics)
             with self.assertRaisesRegex(RuntimeError, "not initialized"):
                 cb.on_validation_epoch_end(
                     SimpleNamespace(global_step=1, current_epoch=0, sanity_checking=False),
-                    module,
+                    SimpleNamespace(agent=SimpleNamespace()),
                 )
 
             # Real Lightning Trainer with num_sanity_val_steps=2 and non-existent output dir.
             class TinyFFModule(pl.LightningModule):
-                def __init__(self):
+                def __init__(self, fail_val=False):
                     super().__init__()
                     self.layer = torch.nn.Linear(1, 1)
                     self.agent = SimpleNamespace(
@@ -131,12 +139,15 @@ class TestFFRun(unittest.TestCase):
                         ff_metrics=None,
                     )
                     self.val_calls = 0
+                    self.fail_val = fail_val
 
                 def training_step(self, batch, batch_idx):
                     return self.layer(batch).square().mean()
 
                 def validation_step(self, batch, batch_idx):
                     self.val_calls += 1
+                    if self.fail_val:
+                        raise ValueError("boom in val")
                     if self.agent.ff_metrics is not None:
                         state = torch.zeros(1, 9, 128, 256, dtype=torch.int8)
                         state[0, 1:, 16, 128] = 1
@@ -170,3 +181,28 @@ class TestFFRun(unittest.TestCase):
             self.assertEqual(record["global_step"], 2)
             self.assertEqual(record["horizons"][0]["samples"], 2)
             self.assertEqual(record["horizons"][0]["fixed"]["occupied"], 2)
+
+            # Exception mid-validation clears ff_metrics so accumulators do not leak.
+            failing = TinyFFModule(fail_val=True)
+            fail_dir = Path(tmp) / "fail_dir"
+            fail_trainer = pl.Trainer(
+                accelerator="cpu", devices=1, max_epochs=1, num_sanity_val_steps=0,
+                logger=False, enable_progress_bar=False, enable_model_summary=False,
+                enable_checkpointing=False, callbacks=[train.FFValidation(fail_dir)], default_root_dir=tmp,
+            )
+            with self.assertRaisesRegex(ValueError, "boom in val"):
+                fail_trainer.fit(failing, loader, loader)
+            self.assertIsNone(failing.agent.ff_metrics)
+            self.assertFalse(fail_dir.exists())
+
+            # --skip-val (limit_val_batches=0) creates no output file and leaves ff_metrics None.
+            skip_dir = Path(tmp) / "skip_dir"
+            skip_mod = TinyFFModule()
+            skip_trainer = pl.Trainer(
+                accelerator="cpu", devices=1, max_epochs=1, limit_val_batches=0, num_sanity_val_steps=2,
+                logger=False, enable_progress_bar=False, enable_model_summary=False,
+                enable_checkpointing=False, callbacks=[train.FFValidation(skip_dir)], default_root_dir=tmp,
+            )
+            skip_trainer.fit(skip_mod, loader, loader)
+            self.assertIsNone(skip_mod.agent.ff_metrics)
+            self.assertFalse(skip_dir.exists())

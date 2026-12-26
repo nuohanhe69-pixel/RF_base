@@ -17,7 +17,8 @@ def _ratio(a, b):
 
 
 def default_anchor_path() -> Path:
-    data_root = Path(os.environ.get("RFWORLD_DATA_ROOT") or "/home/hnh/rfworld_work/dataset")
+    rfw_root = Path(os.environ.get("RFW_ROOT") or "/home/hnh/rfworld_work")
+    data_root = Path(os.environ.get("RFWORLD_DATA_ROOT") or (rfw_root / "dataset"))
     return data_root / "planning" / "trajectory_anchors_1024.npy"
 
 
@@ -38,6 +39,12 @@ def load_anchor_region(
                 f"got {actual_sha}, expected {expected_sha256}"
             )
     anchors = np.load(path, allow_pickle=False)
+    if not isinstance(anchors, np.ndarray):
+        if hasattr(anchors, "close"):
+            anchors.close()
+        raise ValueError(f"Expected a single .npy array of [1024,8,3] anchors, got {type(anchors).__name__}")
+    if not np.issubdtype(anchors.dtype, np.floating):
+        raise ValueError(f"Expected floating-point trajectory anchors, got dtype={anchors.dtype}")
     if anchors.ndim != 3 or anchors.shape != (1024, 8, 3):
         raise ValueError(f"Expected [1024,8,3] trajectory anchors, got {anchors.shape}")
     if not np.isfinite(anchors).all():

@@ -27,8 +27,8 @@ def future_region(candidates: Tensor, kernel_size: int = 9) -> Tensor:
     """Rasterize the union of rear-axle neighborhoods independently for every (B, k)."""
     if candidates.ndim != 4 or candidates.shape[1:] != (1024, 8, 3):
         raise ValueError(f"Expected [B,1024,8,3] candidates, got {candidates.shape}")
-    if kernel_size < 1 or kernel_size % 2 == 0:
-        raise ValueError("FF kernel must be positive and odd")
+    if isinstance(kernel_size, bool) or not isinstance(kernel_size, int) or kernel_size < 1 or kernel_size % 2 == 0:
+        raise ValueError("FF kernel must be a positive odd integer")
     xy = candidates.detach()[..., :2].float().transpose(1, 2)
     # Reject NaN/Inf and out-of-range coordinates before float-to-int64 conversion.
     in_bounds = (

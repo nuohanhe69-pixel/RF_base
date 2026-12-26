@@ -238,6 +238,27 @@ class TestFFData(unittest.TestCase):
             np.save(bad_nan, nan_anchors)
             with self.assertRaisesRegex(ValueError, "non-finite"):
                 load_anchor_region(bad_nan, 9, None)
+            bad_npz = tmp_path / "bad_archive.npz"
+            np.savez(bad_npz, anchors=anchors)
+            with self.assertRaisesRegex(ValueError, r"\.npy"):
+                load_anchor_region(bad_npz, 9, None)
+            bad_bool = tmp_path / "bad_bool.npy"
+            np.save(bad_bool, np.zeros((1024, 8, 3), dtype=bool))
+            with self.assertRaisesRegex(ValueError, "floating"):
+                load_anchor_region(bad_bool, 9, None)
+            bad_str = tmp_path / "bad_str.npy"
+            np.save(bad_str, np.full((1024, 8, 3), "x"))
+            with self.assertRaisesRegex(ValueError, "floating"):
+                load_anchor_region(bad_str, 9, None)
+
+            # default_anchor_path respects RFW_ROOT fallback when RFWORLD_DATA_ROOT is unset.
+            with patch.dict(os.environ, {"RFW_ROOT": str(tmp_path), "RFWORLD_DATA_ROOT": ""}):
+                self.assertEqual(
+                    audit.default_anchor_path(),
+                    tmp_path / "dataset" / "planning" / "trajectory_anchors_1024.npy",
+                )
+            with patch.dict(os.environ, {"RFW_ROOT": str(tmp_path), "RFWORLD_DATA_ROOT": str(data_root)}):
+                self.assertEqual(audit.default_anchor_path(), anchor_file)
 
             # Build sealed package where all 9 horizons are known inside 9x9 anchor region.
             core, ff = tmp_path / "core", tmp_path / "ff"

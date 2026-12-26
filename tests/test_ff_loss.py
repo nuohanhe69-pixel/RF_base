@@ -22,8 +22,9 @@ class TestFFLoss(unittest.TestCase):
         self.assertEqual(int(r.sum()), 25 + 81 + 81)
         for i in range(2):
             self.assertTrue(torch.equal(r[i], future_region(self.c[i:i+1])[0]))
-        with self.assertRaises(ValueError):
-            future_region(self.c, 8)
+        for bad_k in (0, -1, 8, 9.0, True):
+            with self.assertRaises(ValueError):
+                future_region(self.c, bad_k)
 
     def test_gradient_polarity_unknown_center_and_weights(self):
         self.c[0, :, 1, :2] = torch.tensor([10, 0])

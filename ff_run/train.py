@@ -43,7 +43,7 @@ class SyntheticFFDataset(base.SyntheticOriginalRFWorldDataset):
 
 class FFValidation(base.pl.Callback):
     def __init__(self, output_dir):
-        self.path = Path(output_dir) / "occupancy_by_horizon.jsonl"
+        self.path = Path(output_dir).expanduser() / "occupancy_by_horizon.jsonl"
 
     def on_validation_epoch_start(self, trainer, pl_module):
         if getattr(trainer, "sanity_checking", False):
@@ -54,7 +54,7 @@ class FFValidation(base.pl.Callback):
                                             agent.ff_config.ff_mask_kernel_size)
 
     def on_validation_epoch_end(self, trainer, pl_module):
-        metrics = pl_module.agent.ff_metrics
+        metrics = getattr(pl_module.agent, "ff_metrics", None)
         pl_module.agent.ff_metrics = None
         if getattr(trainer, "sanity_checking", False):
             return
@@ -65,6 +65,9 @@ class FFValidation(base.pl.Callback):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.path.open("a", encoding="utf-8") as out:
             out.write(json.dumps(row, allow_nan=False) + "\n")
+
+    def on_exception(self, trainer, pl_module, exception):
+        pl_module.agent.ff_metrics = None
 
 
 def parse_args(argv=None):
@@ -95,6 +98,8 @@ def parse_args(argv=None):
 def main(argv=None):
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
     args = parse_args(argv)
+    if not args.safety_script.is_file():
+        raise FileNotFoundError(f"Host safety guard script not found: {args.safety_script}")
     safety = run_host_safety_guard(args.safety_script)
     LOGGER.info("Host safety guard PASS: %s", safety)
     experiment = dict(name="ff_v1b", seed=args.seed, batch_size=args.batch_size, smoke_test=args.smoke_test,
